@@ -144,7 +144,7 @@ class ChatStore {
   filterSearchQuery = $state<string>('');
   showArchived = $state<boolean>(false);
   agentMode = $state<'build' | 'plan'>('build');
-  filePreview = $state<FilePreviewRequest | null>(null);
+  filePreviewByChat = $state<Record<string, FilePreviewRequest | null>>({});
   diffReview = $state<{
     messageId: string;
     title: string;
@@ -214,6 +214,10 @@ class ChatStore {
 
   reasoningElapsedMs = $derived.by(() => {
     return this.activeChatId ? this.reasoningElapsedByChat[this.activeChatId] || 0 : 0;
+  });
+
+  filePreview = $derived.by<FilePreviewRequest | null>(() => {
+    return this.activeChatId ? this.filePreviewByChat[this.activeChatId] || null : null;
   });
 
   contextTelemetry = $derived.by<ContextTelemetryData>(() => {
@@ -427,6 +431,7 @@ class ChatStore {
     delete this.pendingQueueByChat[id];
     delete this.draftTextByChat[id];
     delete this.draftAttachmentsByChat[id];
+    delete this.filePreviewByChat[id];
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.removeItem(`omni_chat_msgs_${id}`);
@@ -553,12 +558,16 @@ class ChatStore {
     return Boolean(this.streamingChats[chatId]);
   }
 
-  public openFilePreview(path: string, addedTexts?: string[], removedTexts?: string[], fallbackContent?: string): void {
-    this.filePreview = { path, addedTexts, removedTexts, fallbackContent };
+  public openFilePreview(path: string, addedTexts?: string[], removedTexts?: string[], fallbackContent?: string, targetChatId?: string): void {
+    const cid = targetChatId || this.activeChatId;
+    if (!cid) return;
+    this.filePreviewByChat[cid] = { path, addedTexts, removedTexts, fallbackContent };
   }
 
-  public closeFilePreview(): void {
-    this.filePreview = null;
+  public closeFilePreview(targetChatId?: string): void {
+    const cid = targetChatId || this.activeChatId;
+    if (!cid) return;
+    delete this.filePreviewByChat[cid];
   }
 
   public openImagePreview(src: string, alt?: string): void {
