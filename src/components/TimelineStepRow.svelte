@@ -124,7 +124,7 @@ let fallbackPreviewContent = $derived.by(() => {
       </button>
       {#if expanded && step.summary}
         <div
-          transition:slide={{ duration: 150 }}
+          transition:slide|local={{ duration: 150 }}
           class="mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-mono text-[11px] text-[#8E8E95] whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto select-text"
         >
           {step.summary}
@@ -153,7 +153,7 @@ let fallbackPreviewContent = $derived.by(() => {
       </button>
       {#if expanded}
         <div
-          transition:slide={{ duration: 150 }}
+          transition:slide|local={{ duration: 150 }}
           data-omni-thought-body=""
           class="thought-prose mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-sans text-[13.5px] text-[#8E8E95] leading-relaxed max-h-64 overflow-y-auto select-text"
         >
@@ -219,7 +219,7 @@ let fallbackPreviewContent = $derived.by(() => {
 
       {#if expanded && expandedToolView}
         {@const { readableOut, genImg, imgFile, writeFile, readFile, toolImg, cu, miniDiff, skillHtml } = expandedToolView}
-        <div transition:slide={{ duration: 150 }} class="mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-mono text-[11px] text-[#8E8E95] space-y-1.5 select-text">
+        <div transition:slide|local={{ duration: 150 }} class="mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-mono text-[11px] text-[#8E8E95] space-y-1.5 select-text">
           {#if genImg}
             <div class="rounded-[8px] border border-white/[0.08] bg-[#0E0E11] p-3 space-y-2.5">
               {#if genImg.dataUrl}

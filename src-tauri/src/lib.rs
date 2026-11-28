@@ -1323,37 +1323,129 @@ pub(crate) fn history_to_ui_json(
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut active_assistant: Option<serde_json::Value> = None;
+    let mut cached_cursor: usize = 0;
 
-    let flush_assistant = |acc: &mut Option<serde_json::Value>, out: &mut Vec<serde_json::Value>| {
+    let find_cached_match = |role: &str, text_hint: &str, cursor: &mut usize| -> Option<serde_json::Value> {
+        let hint_trimmed = text_hint.trim();
+        for idx in *cursor..cached_arr.len() {
+            let cm = &cached_arr[idx];
+            if cm.get("role").and_then(|v| v.as_str()) != Some(role) {
+                continue;
+            }
+            if !hint_trimmed.is_empty() {
+                let cm_content = cm.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let same_prefix = cm_content == hint_trimmed
+                    || (!cm_content.is_empty() && (hint_trimmed.starts_with(cm_content) || cm_content.starts_with(hint_trimmed)));
+                if same_prefix {
+                    *cursor = idx + 1;
+                    return Some(cm.clone());
+                }
+            }
+        }
+        if let Some(cm) = cached_arr.get(*cursor) {
+            if cm.get("role").and_then(|v| v.as_str()) == Some(role) {
+                *cursor += 1;
+                return Some(cm.clone());
+            }
+        }
+        None
+    };
+
+    let flush_assistant = |acc: &mut Option<serde_json::Value>, out: &mut Vec<serde_json::Value>, cursor: &mut usize| {
         if let Some(mut msg) = acc.take() {
-            let cached_match = cached_arr.get(out.len());
+            let content_hint = msg.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cached_match = find_cached_match("assistant", &content_hint, cursor);
             if let Some(cm) = cached_match {
-                if cm.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-                    if let Some(id) = cm.get("id").and_then(|v| v.as_str()) {
-                        msg["id"] = serde_json::Value::String(id.to_string());
+                if let Some(id) = cm.get("id").and_then(|v| v.as_str()) {
+                    msg["id"] = serde_json::Value::String(id.to_string());
+                }
+                if let Some(ca) = cm.get("createdAt").and_then(|v| v.as_i64()) {
+                    msg["createdAt"] = serde_json::json!(ca);
+                }
+                if let Some(sa) = cm.get("startedAt").and_then(|v| v.as_i64()) {
+                    msg["startedAt"] = serde_json::json!(sa);
+                }
+                if let Some(fa) = cm.get("finishedAt").and_then(|v| v.as_i64()) {
+                    msg["finishedAt"] = serde_json::json!(fa);
+                }
+                if let Some(mid) = cm.get("modelId").and_then(|v| v.as_str()) {
+                    if !mid.trim().is_empty() {
+                        msg["modelId"] = serde_json::Value::String(mid.to_string());
                     }
-                    if let Some(ca) = cm.get("createdAt").and_then(|v| v.as_i64()) {
-                        msg["createdAt"] = serde_json::json!(ca);
+                }
+                if let Some(err) = cm.get("error").and_then(|v| v.as_str()) {
+                    if !err.trim().is_empty() {
+                        msg["error"] = serde_json::Value::String(err.to_string());
                     }
-                    if let Some(mid) = cm.get("modelId").and_then(|v| v.as_str()) {
-                        if !mid.trim().is_empty() {
-                            msg["modelId"] = serde_json::Value::String(mid.to_string());
-                        }
-                    }
-                    if let Some(err) = cm.get("error").and_then(|v| v.as_str()) {
-                        if !err.trim().is_empty() {
-                            msg["error"] = serde_json::Value::String(err.to_string());
-                        }
-                    }
-                    let cached_steps_len = cm.get("steps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                    let built_steps_len = msg.get("steps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                    if cached_steps_len > 0 && cached_steps_len >= built_steps_len {
-                        msg["steps"] = cm["steps"].clone();
-                        if let Some(tc) = cm.get("toolCalls") {
-                            msg["toolCalls"] = tc.clone();
+                }
+                let mut cached_tool_timing: std::collections::HashMap<String, (Option<i64>, Option<i64>, Option<i64>)> =
+                    std::collections::HashMap::new();
+                if let Some(ctcs) = cm.get("toolCalls").and_then(|v| v.as_array()) {
+                    for tc in ctcs {
+                        if let Some(tid) = tc.get("toolCallId").and_then(|v| v.as_str()) {
+                            cached_tool_timing.insert(
+                                tid.to_string(),
+                                (
+                                    tc.get("startedAt").and_then(|v| v.as_i64()),
+                                    tc.get("finishedAt").and_then(|v| v.as_i64()),
+                                    tc.get("elapsedMs").and_then(|v| v.as_i64()),
+                                ),
+                            );
                         }
                     }
                 }
+                if !cached_tool_timing.is_empty() {
+                    if let Some(arr) = msg.get_mut("toolCalls").and_then(|v| v.as_array_mut()) {
+                        for tc in arr.iter_mut() {
+                            if let Some(tid) = tc.get("toolCallId").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                                if let Some((sa, fa, em)) = cached_tool_timing.get(&tid) {
+                                    if let Some(v) = sa { tc["startedAt"] = serde_json::json!(v); }
+                                    if let Some(v) = fa { tc["finishedAt"] = serde_json::json!(v); }
+                                    if let Some(v) = em { tc["elapsedMs"] = serde_json::json!(v); }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(steps) = msg.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                        for st in steps.iter_mut() {
+                            if st.get("kind").and_then(|v| v.as_str()) == Some("tool") {
+                                if let Some(rec) = st.get_mut("record") {
+                                    if let Some(tid) = rec.get("toolCallId").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                                        if let Some((sa, fa, em)) = cached_tool_timing.get(&tid) {
+                                            if let Some(v) = sa { rec["startedAt"] = serde_json::json!(v); }
+                                            if let Some(v) = fa { rec["finishedAt"] = serde_json::json!(v); }
+                                            if let Some(v) = em { rec["elapsedMs"] = serde_json::json!(v); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let cached_steps_len = cm.get("steps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                let built_steps_len = msg.get("steps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                if cached_steps_len > 0 && cached_steps_len >= built_steps_len {
+                    msg["steps"] = cm["steps"].clone();
+                    if let Some(tc) = cm.get("toolCalls") {
+                        msg["toolCalls"] = tc.clone();
+                    }
+                }
+            }
+            if msg.get("startedAt").and_then(|v| v.as_i64()).is_none() {
+                if let Some(ca) = msg.get("createdAt").and_then(|v| v.as_i64()) {
+                    msg["startedAt"] = serde_json::json!(ca);
+                }
+            }
+            if msg.get("finishedAt").and_then(|v| v.as_i64()).is_none() {
+                let mut max_end = msg.get("startedAt").and_then(|v| v.as_i64()).unwrap_or(now_ms);
+                if let Some(arr) = msg.get("toolCalls").and_then(|v| v.as_array()) {
+                    for tc in arr {
+                        if let Some(fa) = tc.get("finishedAt").and_then(|v| v.as_i64()) {
+                            if fa > max_end { max_end = fa; }
+                        }
+                    }
+                }
+                msg["finishedAt"] = serde_json::json!(max_end);
             }
             out.push(msg);
         }
@@ -1364,25 +1456,28 @@ pub(crate) fn history_to_ui_json(
             continue;
         }
         if m.role == "user" {
-            flush_assistant(&mut active_assistant, &mut ui_msgs);
+            flush_assistant(&mut active_assistant, &mut ui_msgs, &mut cached_cursor);
             let idx = ui_msgs.len();
-            let cached_match = cached_arr.get(idx);
+            let u_text = m.content.as_text_lossy();
+            let cached_match = find_cached_match("user", &u_text, &mut cached_cursor);
             let id = cached_match
+                .as_ref()
                 .and_then(|cm| cm.get("id").and_then(|v| v.as_str()))
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("rec-u-{}", idx));
             let created_at = cached_match
+                .as_ref()
                 .and_then(|cm| cm.get("createdAt").and_then(|v| v.as_i64()))
                 .unwrap_or(now_ms);
             let mut obj = serde_json::json!({
                 "id": id,
                 "chatId": chat_id,
                 "role": "user",
-                "content": m.content.as_text_lossy(),
+                "content": u_text,
                 "createdAt": created_at,
                 "streaming": false
             });
-            if let Some(atts) = cached_match.and_then(|cm| cm.get("attachments")) {
+            if let Some(atts) = cached_match.as_ref().and_then(|cm| cm.get("attachments")) {
                 obj["attachments"] = atts.clone();
             }
             ui_msgs.push(obj);
@@ -1415,8 +1510,10 @@ pub(crate) fn history_to_ui_json(
                     };
                     entry["reasoningContent"] = serde_json::Value::String(next_r);
                     if let Some(steps) = entry["steps"].as_array_mut() {
+                        let sid = format!("rec-th-{}-{}", ui_msgs.len(), steps.len());
                         steps.push(serde_json::json!({
                             "kind": "thought",
+                            "id": sid,
                             "text": r,
                             "startedAt": now_ms,
                             "finishedAt": now_ms
@@ -1430,8 +1527,10 @@ pub(crate) fn history_to_ui_json(
                 let has_tools = m.tool_calls.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
                 if has_tools {
                     if let Some(steps) = entry["steps"].as_array_mut() {
+                        let sid = format!("rec-msg-{}-{}", ui_msgs.len(), steps.len());
                         steps.push(serde_json::json!({
                             "kind": "message",
+                            "id": sid,
                             "text": msg_text
                         }));
                     }
@@ -1445,8 +1544,10 @@ pub(crate) fn history_to_ui_json(
                     entry["content"] = serde_json::Value::String(next_c);
                     if let Some(steps) = entry["steps"].as_array_mut() {
                         if !steps.is_empty() {
+                            let sid = format!("rec-msg-{}-{}", ui_msgs.len(), steps.len());
                             steps.push(serde_json::json!({
                                 "kind": "message",
+                                "id": sid,
                                 "text": msg_text
                             }));
                         }
@@ -1491,7 +1592,7 @@ pub(crate) fn history_to_ui_json(
         }
     }
 
-    flush_assistant(&mut active_assistant, &mut ui_msgs);
+    flush_assistant(&mut active_assistant, &mut ui_msgs, &mut cached_cursor);
     if let Some(err) = last_error.map(str::trim).filter(|s| !s.is_empty()) {
         let append_new = match ui_msgs.last_mut() {
             Some(last) if last.get("role").and_then(|v| v.as_str()) == Some("assistant") => {
@@ -1534,6 +1635,7 @@ pub(crate) fn history_to_ui_json(
                 .unwrap_or(true);
             if has_paused_tool || empty_content {
                 last["paused"] = serde_json::Value::Bool(true);
+                last["statusText"] = serde_json::Value::String("Paused".to_string());
             }
         }
     }
@@ -3988,14 +4090,16 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => {
                         let st = app.state::<AppManagedState>();
-                        let _ = st.tool_dispatcher.pty_manager.kill_all();
+                        let stream_mgr = st.stream_mgr.clone();
+                        let db = st.app_state.db.clone();
                         let tg = st.telegram_mgr.clone();
                         let mcp = st.mcp_catalog.clone();
                         let _ = std::thread::spawn(move || {
                             tauri::async_runtime::block_on(async move {
                                 let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
+                                    std::time::Duration::from_secs(3),
                                     async {
+                                        stream_mgr.flush_all_live_checkpoints_and_cancel(&db).await;
                                         tg.stop().await;
                                         mcp.disconnect_all().await;
                                     },
@@ -4004,6 +4108,7 @@ pub fn run() {
                             });
                         })
                         .join();
+                        let _ = st.tool_dispatcher.pty_manager.kill_all();
                         let _ = tools::phantom_session::restore_all_staged_windows(true);
                         app.exit(0);
                     }
@@ -4046,9 +4151,22 @@ pub fn run() {
                 let app = window.app_handle();
                 let state = app.state::<AppManagedState>();
                 if state.has_active_tasks() {
+                    let _ = app.emit("omni-flush-before-hide", ());
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
+                    let stream_mgr = state.stream_mgr.clone();
+                    let db = state.app_state.db.clone();
+                    let _ = std::thread::spawn(move || {
+                        tauri::async_runtime::block_on(async move {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                stream_mgr.flush_all_live_checkpoints_and_cancel(&db),
+                            )
+                            .await;
+                        });
+                    })
+                    .join();
                     let _ = state.tool_dispatcher.pty_manager.kill_all();
                     let _ = tools::phantom_session::restore_all_staged_windows(true);
                 }

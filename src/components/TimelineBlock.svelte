@@ -223,9 +223,9 @@ function toggleStep(key: string) {
       </button>
 
       {#if pipelineExpanded}
-        <div transition:slide={{ duration: 150 }} class="mt-1 pl-3 space-y-1">
-          {#each normalizedSteps as step, idx (step.kind === 'tool' ? step.record.toolCallId : step.id)}
-            {@const stepKey = step.kind === 'tool' ? `tool:${step.record.toolCallId}` : `${step.kind}:${step.id}`}
+        <div transition:slide|local={{ duration: 150 }} class="mt-1 pl-3 space-y-1">
+          {#each normalizedSteps as step, idx (`${step.kind === 'tool' ? step.record?.toolCallId || 'tool' : step.id || step.kind}:${idx}`)}
+            {@const stepKey = step.kind === 'tool' ? `tool:${step.record?.toolCallId || idx}:${idx}` : `${step.kind}:${step.id || idx}:${idx}`}
             {@const isLastThoughtStreaming = step.kind === 'thought' && isStreaming && idx === normalizedSteps.length - 1}
             <TimelineStepRow
               {step}
@@ -314,7 +314,7 @@ function toggleStep(key: string) {
               </div>
               {#if showErrorTrace && !isCanceled}
                 <div
-                  transition:slide={{ duration: 150 }}
+                  transition:slide|local={{ duration: 150 }}
                   class="mt-1 mb-1 pl-3 border-l border-[#F87171]/25 font-mono text-[11px] text-[#A3A3AA] whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-text"
                 >
                   {error}
@@ -396,7 +396,7 @@ function toggleStep(key: string) {
         </div>
         {#if showErrorTrace && !isCanceled}
           <div
-            transition:slide={{ duration: 150 }}
+            transition:slide|local={{ duration: 150 }}
             class="mt-1 mb-1 pl-3 border-l border-[#F87171]/25 font-mono text-[11px] text-[#A3A3AA] whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-text"
           >
             {error}

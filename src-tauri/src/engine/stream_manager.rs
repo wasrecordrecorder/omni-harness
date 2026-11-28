@@ -280,4 +280,69 @@ impl StreamManager {
         }
         false
     }
+
+    pub async fn flush_all_live_checkpoints_and_cancel(&self, db: &crate::db::Database) {
+        let entries: Vec<(String, SessionHandle)> = {
+            let map = self.sessions.read().await;
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (chat_id, session) in entries {
+            let snap = session.snapshot_live_context();
+            let mut history = snap.history;
+            let has_streaming_buf =
+                !snap.streaming_text.trim().is_empty() || !snap.streaming_reasoning.trim().is_empty();
+            let has_running_tools = !snap.running_tools.is_empty();
+
+            if has_streaming_buf || has_running_tools {
+                let mut tool_calls = Vec::new();
+                for rt in &snap.running_tools {
+                    tool_calls.push(crate::llm::ToolCall {
+                        id: rt.id.clone(),
+                        call_type: "function".to_string(),
+                        function: crate::llm::FunctionCall {
+                            name: rt.name.clone(),
+                            arguments: rt.arguments.clone(),
+                        },
+                        thought_signature: None,
+                    });
+                }
+                let already_has_last_tool_msg = !tool_calls.is_empty()
+                    && history
+                        .last()
+                        .and_then(|m| m.tool_calls.as_ref())
+                        .map(|tcs| tool_calls.iter().all(|tc| tcs.iter().any(|x| x.id == tc.id)))
+                        .unwrap_or(false);
+                if !already_has_last_tool_msg {
+                    history.push(crate::llm::request_compat::ChatMessage {
+                        role: "assistant".to_string(),
+                        content: crate::llm::request_compat::MessageContent::Text(snap.streaming_text),
+                        name: None,
+                        tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
+                        tool_call_id: None,
+                        reasoning_content: if snap.streaming_reasoning.trim().is_empty() {
+                            None
+                        } else {
+                            Some(snap.streaming_reasoning)
+                        },
+                    });
+                }
+            }
+
+            if !history.is_empty() {
+                if let Ok(json) = serde_json::to_string(&history) {
+                    let _ = db.save_checkpoint(&chat_id, &json);
+                    let _ = db.save_checkpoint(&format!("full_ctx:{}", chat_id), &json);
+                }
+            }
+            if session.is_active() {
+                session.cancel();
+                session.set_status(SessionStatus::Interrupted).await;
+            }
+        }
+        {
+            let map = self.sessions.read().await;
+            Self::recount_locked(&map, &self.active_count);
+        }
+        db.checkpoint_wal();
+    }
 }

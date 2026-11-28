@@ -356,6 +356,11 @@ class ChatStore {
       };
       window.addEventListener('beforeunload', this.unloadHandler);
       window.addEventListener('pagehide', this.unloadHandler);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          this.flushAllBeforeClose();
+        }
+      });
     }
     this.init();
   }
@@ -495,19 +500,63 @@ class ChatStore {
   private normalizeLoadedMessages(chatId: string, parsedMsgs: ChatMessage[]): { msgs: ChatMessage[]; changed: boolean } {
     let changed = false;
     const isCurrentlyStreaming = Boolean(this.streamingChats[chatId]);
-    for (const m of parsedMsgs) {
+    let lastNonSysIdx = -1;
+    for (let i = parsedMsgs.length - 1; i >= 0; i--) {
+      if (parsedMsgs[i]?.role !== 'system') {
+        lastNonSysIdx = i;
+        break;
+      }
+    }
+    for (let i = 0; i < parsedMsgs.length; i++) {
+      const m = parsedMsgs[i];
+      if (!m) continue;
+      if (Array.isArray(m.toolCalls)) {
+        for (let ti = 0; ti < m.toolCalls.length; ti++) {
+          const tc = m.toolCalls[ti] as any;
+          if (tc && !tc.toolCallId) {
+            tc.toolCallId = `rec-tc-${i}-${ti}`;
+            changed = true;
+          }
+        }
+      }
+      if (Array.isArray(m.steps)) {
+        for (let si = 0; si < m.steps.length; si++) {
+          const st = m.steps[si] as any;
+          if (!st) continue;
+          if (st.kind === 'tool') {
+            if (st.record && !st.record.toolCallId) {
+              st.record.toolCallId = `rec-st-tc-${i}-${si}`;
+              changed = true;
+            }
+          } else if (!st.id) {
+            st.id = `rec-st-${st.kind || 'step'}-${i}-${si}`;
+            changed = true;
+          }
+        }
+      }
+      const isLastMsg = i === lastNonSysIdx;
+      if (i < lastNonSysIdx && m.paused) {
+        m.paused = false;
+        if (m.statusText === 'Paused') m.statusText = undefined;
+        changed = true;
+      }
       if (m.streaming && !isCurrentlyStreaming) {
         m.streaming = false;
-        m.paused = true;
-        m.statusText = 'Paused';
+        if (isLastMsg && m.role === 'assistant') {
+          m.paused = true;
+          m.statusText = 'Paused';
+        } else {
+          m.paused = false;
+          if (m.statusText === 'Paused') m.statusText = undefined;
+        }
         const lastToolEnd = Array.isArray(m.toolCalls)
           ? m.toolCalls.reduce((mx: number, tc: any) => Math.max(mx, tc.finishedAt || tc.startedAt || 0), 0)
           : 0;
         const lastThoughtEnd = Array.isArray(m.steps)
           ? m.steps.reduce((mx: number, st: any) => Math.max(mx, st.finishedAt || st.startedAt || 0), 0)
           : 0;
-        m.finishedAt = m.finishedAt || Math.max(lastToolEnd, lastThoughtEnd) || m.startedAt || m.createdAt || Date.now();
-        this.finalizeRunningTools(m, 'paused');
+        m.finishedAt = m.finishedAt || Math.max(lastToolEnd, lastThoughtEnd) || m.startedAt || m.createdAt;
+        this.finalizeRunningTools(m, isLastMsg ? 'paused' : 'cancelled');
         changed = true;
       }
     }
@@ -887,6 +936,12 @@ class ChatStore {
         });
         if (this.disposed) { u4(); return; }
         this.unlisteners.push(u4);
+
+        const u5 = await listen('omni-flush-before-hide', () => {
+          this.flushAllBeforeClose();
+        });
+        if (this.disposed) { u5(); return; }
+        this.unlisteners.push(u5);
       })
       .catch(() => {});
   }
@@ -2035,9 +2090,19 @@ class ChatStore {
                 .then((snap) => {
                   if (!snap || this.streamingChats[id]) return;
                   const cur = this.messagesByChat[id] || [];
-                  if (this.scoreMessageList(snap.msgs) > this.scoreMessageList(cur) + 20) {
-                    this.messagesByChat[id] = snap.msgs;
-                    this.saveChatMessagesToStorage(id, snap.msgs);
+                  if (snap.recovered || this.scoreMessageList(snap.msgs) > this.scoreMessageList(cur) + 20) {
+                    const merged = snap.msgs.map((sm, idx) => {
+                      const prev = cur.find((cm) => cm.id === sm.id) || (cur[idx]?.role === sm.role ? cur[idx] : undefined);
+                      if (!prev) return sm;
+                      return {
+                        ...sm,
+                        startedAt: prev.startedAt || sm.startedAt,
+                        finishedAt: prev.finishedAt && (!sm.paused || idx < snap.msgs.length - 1) ? prev.finishedAt : sm.finishedAt,
+                        attachments: sm.attachments || prev.attachments
+                      };
+                    });
+                    this.messagesByChat[id] = merged;
+                    this.saveChatMessagesToStorage(id, merged);
                     if (snap.recovered) {
                       void this.saveSessions(id, true, false);
                     }

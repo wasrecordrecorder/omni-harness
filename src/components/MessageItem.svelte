@@ -389,7 +389,7 @@ function handleContainerClick(event: MouseEvent) {
 </script>
 
 <div
-  in:fly={{ y: animateEntrance ? 10 : 0, duration: animateEntrance ? 200 : 0 }}
+  in:fly|local={{ y: animateEntrance ? 10 : 0, duration: animateEntrance ? 200 : 0 }}
   class="w-full py-2.5 group"
   onclick={handleContainerClick}
   role="presentation"
@@ -641,7 +641,7 @@ function handleContainerClick(event: MouseEvent) {
           </div>
 
           {#if diffSummaryExpanded}
-            <div transition:slide={{ duration: 150 }} class="border-t border-white/[0.06] divide-y divide-white/[0.04]">
+            <div transition:slide|local={{ duration: 150 }} class="border-t border-white/[0.06] divide-y divide-white/[0.04]">
               {#each turnDiffSummary.files as f (f.path)}
                 <button
                   type="button"

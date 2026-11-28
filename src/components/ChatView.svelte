@@ -268,13 +268,13 @@ $effect(() => {
     role="presentation"
     class="flex-1 min-h-0 overflow-y-auto pl-9 pr-6 pt-2 pb-4"
   >
-    {#if !isEmpty}
-      {#key chatStore.activeChatId}
+    {#key chatStore.activeChatId}
+      {#if !isEmpty}
         <div
-          in:fly={{ y: 10, duration: 200, easing: cubicOut }}
+          in:fly|local={{ y: 8, duration: 160, easing: cubicOut }}
           class="max-w-[720px] mx-auto space-y-2"
         >
-          {#each chatStore.messages as message, idx (message.id)}
+          {#each chatStore.messages as message, idx (`${message.id}:${idx}`)}
             <div
               class="chat-message-item"
               data-user-turn-id={message.role === 'user' ? message.id : undefined}
@@ -292,8 +292,8 @@ $effect(() => {
             </div>
           {/each}
         </div>
-      {/key}
-    {/if}
+      {/if}
+    {/key}
   </div>
 
   <div class="shrink-0 px-6 pb-5 pt-2 relative">
