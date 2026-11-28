@@ -23,6 +23,43 @@ pub use request_compat::*;
 pub use token_counter::*;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+static THOUGHT_SIG_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn thought_sig_store() -> &'static Mutex<HashMap<String, String>> {
+    THOUGHT_SIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn save_thought_sig(call_id: &str, sig: String) {
+    if call_id.is_empty() || sig.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = thought_sig_store().lock() {
+        if map.len() > 8000 {
+            let keys_to_remove: Vec<String> = map.keys().take(3000).cloned().collect();
+            for k in keys_to_remove {
+                map.remove(&k);
+            }
+        }
+        map.insert(call_id.to_string(), sig);
+    }
+}
+
+pub fn get_thought_sig(call_id: &str) -> Option<String> {
+    if call_id.is_empty() {
+        return None;
+    }
+    if let Ok(map) = thought_sig_store().lock() {
+        if let Some(sig) = map.get(call_id) {
+            if !sig.is_empty() {
+                return Some(sig.clone());
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

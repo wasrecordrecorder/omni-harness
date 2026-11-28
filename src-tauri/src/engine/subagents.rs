@@ -685,10 +685,12 @@ impl SubagentRunner {
                     StreamEvent::ReasoningDelta { delta } => reasoning.push_str(&delta),
                     StreamEvent::Error { error } => stream_error = Some(error),
                     StreamEvent::ToolCallComplete { id, name, arguments, .. } => {
+                        let sig = crate::llm::get_thought_sig(&id);
                         tcs.push(ToolCall {
                             id,
                             call_type: "function".to_string(),
                             function: FunctionCall { name, arguments },
+                            thought_signature: sig,
                         });
                     }
                     _ => {}

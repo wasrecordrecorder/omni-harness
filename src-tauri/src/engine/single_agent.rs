@@ -805,6 +805,9 @@ impl SingleAgentRunner {
         let mut consecutive_compact_failures: u32 = 0;
         let mut reactive_compact_count: u32 = 0;
         let mut empty_retries: u32 = 0;
+        let mut grounding_retries: u32 = 0;
+        let mut pending_forced_tool_choice = false;
+        let mut tools_called_this_turn: u32 = 0;
         let mut incomplete_todo_nudges: u32 = 0;
         let mut plan_mode_entries: u32 = if tools.is_plan_mode() { 1 } else { 0 };
         let mut turn_seq: i64 = 0;
@@ -979,6 +982,12 @@ impl SingleAgentRunner {
                 _ => (None, None),
             };
             Self::sanitize_resumed_history(&mut projection);
+            let req_tool_choice = if pending_forced_tool_choice && !available_tools.is_empty() {
+                pending_forced_tool_choice = false;
+                Some(serde_json::json!("required"))
+            } else {
+                None
+            };
             let mut chat_req = ChatRequest {
                 model: model_name.to_string(),
                 messages: projection,
@@ -991,8 +1000,8 @@ impl SingleAgentRunner {
                 } else {
                     Some(available_tools.clone())
                 },
-                tool_choice: None,
-                reasoning_effort: eff_opt,
+                tool_choice: req_tool_choice,
+                reasoning_effort: eff_opt.clone(),
                 thinking_budget: budget_opt,
                 response_format: None,
                 prompt_cache_key: Some(cache_key.clone()),
@@ -1117,6 +1126,7 @@ impl SingleAgentRunner {
                             ..
                         } => {
                             let is_art = crate::engine::policy_guard::is_internal_artifact_tool(name, arguments);
+                            let sig = crate::llm::get_thought_sig(id);
                             active_tool_calls.push(ToolCall {
                                 id: id.clone(),
                                 call_type: "function".to_string(),
@@ -1124,6 +1134,7 @@ impl SingleAgentRunner {
                                     name: name.clone(),
                                     arguments: arguments.clone(),
                                 },
+                                thought_signature: sig,
                             });
                             if is_art {
                                 content_prefix_buffer.clear();
@@ -1413,6 +1424,8 @@ impl SingleAgentRunner {
                 })
                 .await;
 
+            let assistant_text_len = assistant_text.trim().chars().count();
+            let assistant_reasoning_len = assistant_reasoning.trim().chars().count();
             let mut assistant_msg = ChatMessage::assistant(assistant_text);
             if !assistant_reasoning.is_empty() {
                 assistant_msg.reasoning_content = Some(assistant_reasoning);
@@ -1452,6 +1465,54 @@ impl SingleAgentRunner {
                     let _ = event_sender.send(StreamEvent::Error { error: msg.clone() }).await;
                     return Err(msg);
                 }
+
+                if tools_called_this_turn == 0 && !available_tools.is_empty() && grounding_retries < 2 && session.is_active() {
+                    let resp_text = history.last().map(|m| m.content.as_text_lossy()).unwrap_or_default();
+                    let expect_reasoning_stream = eff_opt.as_deref() == Some("high")
+                        && caps.supports_reasoning
+                        && caps.reasoning_type != crate::llm::capabilities::ReasoningType::OpenAiEffort
+                        && !caps_registry.is_reasoning_in_cooldown(api_protocol.unwrap_or(base_url), model_name);
+                    let decision = Self::evaluate_grounding_gate(
+                        user_prompt,
+                        &resp_text,
+                        assistant_text_len,
+                        assistant_reasoning_len,
+                        expect_reasoning_stream,
+                    );
+                    if decision.should_retry {
+                        grounding_retries += 1;
+                        history.pop();
+                        session.clear_streaming_buffers();
+                        Self::sync_live_and_checkpoint(session, db, chat_id, history);
+                        let _ = event_sender.send(StreamEvent::TurnBufferReset).await;
+                        pending_forced_tool_choice = decision.require_tool_choice;
+                        history.push(ChatMessage {
+                            role: "user".to_string(),
+                            content: MessageContent::Text(decision.nudge_message.clone()),
+                            name: Some("ephemeral_grounding_nudge".to_string()),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            reasoning_content: None,
+                        });
+                        crate::logger::warn(
+                            "SingleAgent",
+                            &format!(
+                                "Grounding gate triggered on turn {} ({}/2) model={}: {}",
+                                turn_seq, grounding_retries, model_name, decision.reason
+                            ),
+                        );
+                        let _ = event_sender
+                            .send(StreamEvent::RetryNotice {
+                                reason: decision.reason,
+                                attempt: grounding_retries,
+                                model: model_name.to_string(),
+                            })
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
+
                 if !tools.is_plan_mode() && session.is_active() {
                     let remaining: Vec<String> = contract
                         .as_ref()
@@ -1487,6 +1548,15 @@ Complete all remaining items and mark each one as completed via task_board(actio
                 break;
             }
             empty_retries = 0;
+
+            let real_tools_in_step = active_tool_calls
+                .iter()
+                .filter(|tc| !crate::engine::policy_guard::is_internal_artifact_tool(&tc.function.name, &tc.function.arguments))
+                .count() as u32;
+            tools_called_this_turn = tools_called_this_turn.saturating_add(real_tools_in_step);
+            if real_tools_in_step > 0 {
+                history.retain(|m| m.name.as_deref() != Some("ephemeral_grounding_nudge"));
+            }
 
             let _ = state.transition(TaskStateEnum::WaitingTool);
 
@@ -2515,6 +2585,7 @@ Complete all remaining items and mark each one as completed via task_board(actio
             let _ = state.transition(TaskStateEnum::Completed);
         }
 
+        history.retain(|m| m.name.as_deref() != Some("ephemeral_grounding_nudge"));
         crate::tools::phantom_session::restore_all_staged_windows(true);
         session.clear_streaming_buffers();
         session.clear_running_tools();
@@ -2526,5 +2597,176 @@ Complete all remaining items and mark each one as completed via task_board(actio
             let _ = d.delete_checkpoint(chat_id);
         }
         Ok(state)
+    }
+
+    fn evaluate_grounding_gate(
+        user_prompt: &str,
+        response_text: &str,
+        response_chars: usize,
+        reasoning_chars: usize,
+        expect_reasoning_stream: bool,
+    ) -> GroundingGateDecision {
+        let p_low = user_prompt.to_lowercase();
+        let r_low = response_text.to_lowercase();
+
+        let promises_action = [
+            "сейчас проверю",
+            "сейчас исправлю",
+            "сейчас посмотрю",
+            "сейчас запущу",
+            "начинаю анализ",
+            "начинаю работу",
+            "приступаю к",
+            "let me check",
+            "let me inspect",
+            "i will check",
+            "i'll inspect",
+            "i will fix",
+        ]
+        .iter()
+        .any(|pat| r_low.contains(pat));
+
+        let claims_execution = [
+            "исправлено",
+            "исправлен",
+            "пофикшено",
+            "пофикшен",
+            "сделано",
+            "реализовано",
+            "добавлено",
+            "изменено",
+            "удалено",
+            "скомпилировано",
+            "запушено",
+            "закоммичено",
+            "0 errors",
+            "exit_code: 0",
+            "successfully compiled",
+            "all tests passed",
+            "fixed",
+            "implemented",
+            "committed and pushed",
+        ]
+        .iter()
+        .any(|pat| r_low.contains(pat));
+
+        let has_code_or_path_ref = [
+            ".rs", ".ts", ".svelte", ".js", ".py", ".go", ".cpp", ".c", ".h", ".json", ".toml", ".md",
+            "src/", "src-tauri/", "c:\\", "d:\\", "/", "cargo ", "npm ", "git ",
+        ]
+        .iter()
+        .any(|tok| p_low.contains(tok));
+
+        let action_verb_in_prompt = [
+            "почини", "исправ", "фикси", "фикс", "реализ", "сделай", "собери", "запусти",
+            "проверь", "найди", "посмотри", "изучи", "прочитай", "сравни", "обнови", "удали",
+            "добавь", "напиши", "отрефактор", "закоммит", "запуш", "деплой",
+            "fix", "implement", "build", "compile", "test", "check", "inspect", "debug",
+            "read", "edit", "write", "search", "find", "update", "delete", "commit", "push",
+        ]
+        .iter()
+        .any(|verb| p_low.contains(verb));
+
+        let prompt_demands_tools = has_code_or_path_ref || action_verb_in_prompt;
+
+        if promises_action || claims_execution {
+            return GroundingGateDecision {
+                should_retry: true,
+                require_tool_choice: true,
+                reason: "Model claimed work or promised action without executing any tools; enforcing tool-grounded retry...".to_string(),
+                nudge_message: "EXECUTION GROUNDING VIOLATION: You produced a status/completion claim or promised action without calling any tools. Do NOT fabricate edits, builds, or inspection results. Invoke the required tools now and verify everything on real data before responding.".to_string(),
+            };
+        }
+
+        if prompt_demands_tools && response_chars > 140 {
+            return GroundingGateDecision {
+                should_retry: true,
+                require_tool_choice: true,
+                reason: "Action/inspection request answered without calling any tools; retrying with tool execution...".to_string(),
+                nudge_message: "EXECUTION GROUNDING VIOLATION: The user requested inspection, modification, or verification in the workspace/PC, but you called 0 tools. Inspect the real files/state with tools first before answering.".to_string(),
+            };
+        }
+
+        if expect_reasoning_stream && reasoning_chars == 0 && response_chars > 220 {
+            return GroundingGateDecision {
+                should_retry: true,
+                require_tool_choice: false,
+                reason: "HIGH reasoning requested but model skipped thinking phase; retrying...".to_string(),
+                nudge_message: "REASONING CHECK: Reasoning level is HIGH, think carefully step-by-step and verify facts with tools where needed before providing your final answer.".to_string(),
+            };
+        }
+
+        GroundingGateDecision {
+            should_retry: false,
+            require_tool_choice: false,
+            reason: String::new(),
+            nudge_message: String::new(),
+        }
+    }
+}
+
+struct GroundingGateDecision {
+    should_retry: bool,
+    require_tool_choice: bool,
+    reason: String,
+    nudge_message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SingleAgentRunner;
+
+    #[test]
+    fn test_grounding_gate_allows_plain_chat_and_theory_questions() {
+        let g1 = SingleAgentRunner::evaluate_grounding_gate("привет", "Привет.", 7, 0, true);
+        assert!(!g1.should_retry);
+
+        let g2 = SingleAgentRunner::evaluate_grounding_gate(
+            "Что такое borrow checker в Rust?",
+            "Borrow checker проверяет правила владения и заимствования ссылок на этапе компиляции.",
+            85,
+            120,
+            true,
+        );
+        assert!(!g2.should_retry);
+    }
+
+    #[test]
+    fn test_grounding_gate_blocks_fake_completion_without_tools() {
+        let g = SingleAgentRunner::evaluate_grounding_gate(
+            "почини баг",
+            "Исправлено в файле lib.rs, сборка 0 errors, изменения запушены.",
+            60,
+            0,
+            true,
+        );
+        assert!(g.should_retry);
+        assert!(g.require_tool_choice);
+    }
+
+    #[test]
+    fn test_grounding_gate_blocks_action_prompt_without_tools() {
+        let g = SingleAgentRunner::evaluate_grounding_gate(
+            "Проверь почему в src-tauri/src/lib.rs падает тест",
+            &"Судя по всему проблема возникает из-за асинхронной гонки в обработчике состояния и неверного индекса при инициализации сессии. ".repeat(3),
+            360,
+            100,
+            true,
+        );
+        assert!(g.should_retry);
+        assert!(g.require_tool_choice);
+    }
+
+    #[test]
+    fn test_grounding_gate_catches_skipped_high_reasoning() {
+        let g = SingleAgentRunner::evaluate_grounding_gate(
+            "Объясни подробно разницу между Arc<Mutex<T>> и RwLock<T> с примерами компиляции",
+            &"В Rust Arc обеспечивает разделяемое владение, а Mutex и RwLock синхронизируют доступ между потоками. ".repeat(4),
+            390,
+            0,
+            true,
+        );
+        assert!(g.should_retry);
+        assert!(!g.require_tool_choice);
     }
 }

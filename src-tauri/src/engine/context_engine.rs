@@ -334,6 +334,10 @@ impl ContextBuilder {
                     ));
                 }
             }
+            let non_system_turns = transcript.iter().filter(|m| m.role == "assistant").count();
+            if non_system_turns >= 2 {
+                parts.push("Grounding invariant: State facts about files, symbols, edits, builds, or test outputs ONLY from tool calls executed in THIS turn. Never repeat or extrapolate prior turn completion summaries without running fresh verification tools.".to_string());
+            }
             if !parts.is_empty() {
                 proj.push(ChatMessage {
                     role: "user".to_string(),

@@ -191,6 +191,7 @@ impl DebateSwarmRunner {
                             arguments,
                             ..
                         } => {
+                            let sig = crate::llm::get_thought_sig(id);
                             role_tools.push(ToolCall {
                                 id: id.clone(),
                                 call_type: "function".to_string(),
@@ -198,6 +199,7 @@ impl DebateSwarmRunner {
                                     name: name.clone(),
                                     arguments: arguments.clone(),
                                 },
+                                thought_signature: sig,
                             });
                             let _ = event_sender.send(evt).await;
                         }

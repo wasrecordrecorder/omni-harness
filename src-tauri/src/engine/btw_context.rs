@@ -904,6 +904,7 @@ mod tests {
                         name: "terminal_exec".to_string(),
                         arguments: r#"{"command":"python run_acceptance_test.py --phase 1"}"#.to_string(),
                     },
+                    thought_signature: None,
                 }]),
                 tool_call_id: None,
                 reasoning_content: Some("Need to inspect phase 1 exit status".to_string()),

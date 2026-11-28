@@ -1,42 +1,9 @@
 use crate::llm::capabilities::CapabilityRegistry;
 use crate::llm::oauth_accounts;
 use crate::llm::request_compat::{ChatRequest, ContentPart, MessageContent};
-use crate::llm::{LlmError, StreamEvent, TokenUsage};
+use crate::llm::{get_thought_sig, save_thought_sig, LlmError, StreamEvent, TokenUsage};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
-
-static AG_THOUGHT_SIGNATURES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn sig_store() -> &'static Mutex<HashMap<String, String>> {
-    AG_THOUGHT_SIGNATURES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn save_thought_sig(call_id: &str, sig: String) {
-    if sig.is_empty() {
-        return;
-    }
-    if let Ok(mut map) = sig_store().lock() {
-        if map.len() > 5000 {
-            let keys_to_remove: Vec<String> = map.keys().take(2000).cloned().collect();
-            for k in keys_to_remove {
-                map.remove(&k);
-            }
-        }
-        map.insert(call_id.to_string(), sig);
-    }
-}
-
-fn get_thought_sig(call_id: &str) -> Option<String> {
-    if let Ok(map) = sig_store().lock() {
-        if let Some(sig) = map.get(call_id) {
-            if !sig.is_empty() {
-                return Some(sig.clone());
-            }
-        }
-    }
-    None
-}
 
 fn clean_schema_for_antigravity(val: &serde_json::Value) -> serde_json::Value {
     const UNSUPPORTED: &[&str] = &[
@@ -222,7 +189,7 @@ pub async fn stream_antigravity(
                             "args": parsed_args,
                         }
                     });
-                    if let Some(sig) = get_thought_sig(&tc.id) {
+                    if let Some(sig) = tc.thought_signature.clone().or_else(|| get_thought_sig(&tc.id)) {
                         part_val["thoughtSignature"] = serde_json::Value::String(sig);
                     } else if !model_clean.to_ascii_lowercase().contains("claude") {
                         part_val["thoughtSignature"] = serde_json::Value::String("skip_thought_signature_validator".to_string());
@@ -358,42 +325,53 @@ pub async fn stream_antigravity(
     let m_low = model_clean.to_lowercase();
     let is_gpt_oss = m_low.contains("gpt-oss");
     let is_claude = m_low.contains("claude");
-    if let Some(budget) = request.thinking_budget {
-        if is_gpt_oss {
-        } else if (m_low.contains("gemini-3") || m_low.contains("gemini-4")) && !is_claude {
-            let lvl = match request.reasoning_effort.as_deref() {
-                Some("low") => "LOW",
-                Some("medium") => "MEDIUM",
-                _ => "HIGH",
-            };
-            gen_cfg.insert(
-                "thinkingConfig".to_string(),
-                serde_json::json!({
-                    "includeThoughts": true,
-                    "thinkingLevel": lvl,
-                }),
-            );
-        } else if caps.supports_reasoning || m_low.contains("2.5") || m_low.contains("thinking") || is_claude {
-            let cur_max = gen_cfg
-                .get("maxOutputTokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-            let min_required = budget.saturating_add(4096);
-            if cur_max <= budget {
-                let target_max = budget.saturating_add(8192).max(min_required).min(64000);
-                gen_cfg.insert("maxOutputTokens".to_string(), serde_json::json!(target_max));
+    let reasoning_in_cooldown = caps_registry.is_reasoning_in_cooldown("antigravity", &request.model);
+    let eff_budget = request.thinking_budget.or_else(|| {
+        match request.reasoning_effort.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("low") => Some(2048),
+            Some("medium") | Some("med") => Some(8192),
+            Some("high") | Some("max") => Some(16384),
+            _ => None,
+        }
+    });
+    if !reasoning_in_cooldown {
+        if let Some(budget) = eff_budget {
+            if is_gpt_oss {
+            } else if (m_low.contains("gemini-3") || m_low.contains("gemini-4")) && !is_claude {
+                let lvl = match request.reasoning_effort.as_deref() {
+                    Some("low") => "LOW",
+                    Some("medium") => "MEDIUM",
+                    _ => "HIGH",
+                };
+                gen_cfg.insert(
+                    "thinkingConfig".to_string(),
+                    serde_json::json!({
+                        "includeThoughts": true,
+                        "thinkingLevel": lvl,
+                    }),
+                );
+            } else if caps.supports_reasoning || m_low.contains("2.5") || m_low.contains("thinking") || is_claude {
+                let cur_max = gen_cfg
+                    .get("maxOutputTokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let min_required = budget.saturating_add(4096);
+                if cur_max <= budget {
+                    let target_max = budget.saturating_add(8192).max(min_required).min(64000);
+                    gen_cfg.insert("maxOutputTokens".to_string(), serde_json::json!(target_max));
+                }
+                if is_claude {
+                    gen_cfg.remove("temperature");
+                    gen_cfg.remove("topP");
+                }
+                gen_cfg.insert(
+                    "thinkingConfig".to_string(),
+                    serde_json::json!({
+                        "includeThoughts": true,
+                        "thinkingBudget": budget,
+                    }),
+                );
             }
-            if is_claude {
-                gen_cfg.remove("temperature");
-                gen_cfg.remove("topP");
-            }
-            gen_cfg.insert(
-                "thinkingConfig".to_string(),
-                serde_json::json!({
-                    "includeThoughts": true,
-                    "thinkingBudget": budget,
-                }),
-            );
         }
     }
 
@@ -429,6 +407,19 @@ pub async fn stream_antigravity(
                 })
                 .collect();
             inner_req["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
+            if let Some(ref tc) = request.tool_choice {
+                let mode = match tc.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("required") | Some("any") => Some("ANY"),
+                    Some("none") => Some("NONE"),
+                    Some("auto") => Some("AUTO"),
+                    _ => None,
+                };
+                if let Some(m) = mode {
+                    inner_req["toolConfig"] = serde_json::json!({
+                        "functionCallingConfig": { "mode": m }
+                    });
+                }
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 use crate::llm::capabilities::CapabilityRegistry;
 use crate::llm::key_pool::KeyPool;
-use crate::llm::request_compat::{apply_retry_action, handle_provider_error, normalize_request, ChatRequest};
+use crate::llm::request_compat::{apply_retry_action, handle_provider_error_scoped, normalize_request, ChatRequest};
 use crate::llm::{LlmError, StreamEvent, TokenUsage};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -105,6 +105,10 @@ async fn stream_openai_responses_inner(
 
         let caps = caps_registry.get(&request.model);
         normalize_request(&mut request, &caps);
+        if caps_registry.is_reasoning_in_cooldown(&target_url, &request.model) {
+            request.reasoning_effort = None;
+            request.thinking_budget = None;
+        }
 
         let mut system_instructions = Vec::new();
         let mut input_items: Vec<serde_json::Value> = Vec::new();
@@ -240,6 +244,9 @@ async fn stream_openai_responses_inner(
                 })
                 .collect();
             payload["tools"] = serde_json::json!(mapped_tools);
+            if let Some(ref tc) = request.tool_choice {
+                payload["tool_choice"] = tc.clone();
+            }
         }
 
         if use_codex_oauth && provider_name == "openai_codex" {
@@ -560,7 +567,7 @@ async fn stream_openai_responses_inner(
 
         if status.as_u16() == 400 {
             if let Some(action) =
-                handle_provider_error(&error_body, 400, caps_registry, &request.model)
+                handle_provider_error_scoped(&error_body, 400, caps_registry, &target_url, &request.model)
             {
                 apply_retry_action(&mut request, &action);
                 let _ = sender

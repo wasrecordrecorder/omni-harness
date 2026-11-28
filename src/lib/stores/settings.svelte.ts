@@ -154,26 +154,38 @@ export function getSupportedReasoningLevels(
   const detected = prov?.modelCapabilities?.[probeId] || prov?.modelCapabilities?.[modelId];
   const m = probeId.toLowerCase();
   const proto = (prov?.apiProtocol || '').toLowerCase();
-  if (detected && !detected.supportsReasoning) return [];
-  if (!detected && prov && !prov.supportsReasoning) {
-    const heuristicReasoning =
-      m.includes('reason') ||
-      m.includes('thinking') ||
-      m.includes('r1') ||
-      m.includes('o1') ||
-      m.includes('o3') ||
-      m.includes('o4') ||
-      m.includes('gpt-5') ||
-      m.includes('gpt-6') ||
-      m.includes('gemini-2.5') ||
-      m.includes('gemini-3') ||
-      m.includes('gemini-4') ||
-      m.includes('claude') ||
-      m.includes('glm-4.5') ||
-      m.includes('glm-4.7') ||
-      m.includes('glm-5');
-    if (!heuristicReasoning) return [];
+  if (m.includes('non-reasoning') || m.includes('non_reasoning') || m.includes('non-thinking') || m.endsWith('-off') || m.endsWith('-none')) {
+    return [];
   }
+  const hasExplicitReasoningModel =
+    m.includes('reason') ||
+    m.includes('thinking') ||
+    m.includes('-r1') ||
+    m.includes('-r2') ||
+    m.startsWith('o1') ||
+    m.startsWith('o3') ||
+    m.startsWith('o4') ||
+    m.includes('gpt-5') ||
+    m.includes('gpt-6') ||
+    m.includes('gpt-oss') ||
+    m.includes('gemini-2.5') ||
+    m.includes('gemini-3') ||
+    m.includes('gemini-4') ||
+    (m.includes('claude') && (m.includes('3-7') || m.includes('3.7') || m.includes('4') || m.includes('5') || m.includes('fable-5'))) ||
+    m.includes('glm-4.5') ||
+    m.includes('glm-4.7') ||
+    m.includes('glm-5') ||
+    m.includes('kimi-k2') ||
+    m.includes('kimi-k3') ||
+    m.includes('grok-4') ||
+    m.includes('minimax') ||
+    m.includes('mimo') ||
+    m.includes('qwq') ||
+    m.includes('qwen3.5') ||
+    m.includes('qwen3.6') ||
+    m.includes('qwen3.8');
+  if (detected && !detected.supportsReasoning && !hasExplicitReasoningModel) return [];
+  if (!detected && !hasExplicitReasoningModel) return [];
   if (m.includes('gemini-3') || m.includes('gemini-4')) {
     return ['OFF', 'LOW', 'MEDIUM', 'HIGH'];
   }
@@ -186,13 +198,16 @@ export function getSupportedReasoningLevels(
   if (m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) {
     return ['LOW', 'MEDIUM', 'HIGH'];
   }
-  if (proto === 'openai_codex' || m.includes('gpt-5') || m.includes('gpt-6')) {
+  if (proto === 'openai_codex' || m.includes('gpt-5') || m.includes('gpt-6') || m.includes('gpt-oss')) {
     return ['LOW', 'MEDIUM', 'HIGH', 'MAX'];
   }
   if (m.includes('deepseek') && (m.includes('reason') || m.includes('r1'))) {
     return ['OFF', 'HIGH'];
   }
-  return ['OFF', 'LOW', 'MEDIUM', 'HIGH', 'MAX'];
+  if (hasExplicitReasoningModel) {
+    return ['OFF', 'LOW', 'MEDIUM', 'HIGH', 'MAX'];
+  }
+  return [];
 }
 
 export interface DetectedModelInfo {
@@ -338,16 +353,11 @@ class SettingsStore {
         supportsTools: detected.supportsTools
       };
     }
-    const isReasoner =
-      model.includes('reason') ||
-      model.includes('r1') ||
-      model.startsWith('o1') ||
-      model.startsWith('o3');
-
+    const supported = getSupportedReasoningLevels(this.currentProvider, model);
     return {
       modelId: model,
       providerId: this.data.activeProvider,
-      supportsReasoning: !isNonReasoningModelId(model) && (isReasoner || Boolean(this.currentProvider?.supportsReasoning)),
+      supportsReasoning: !isNonReasoningModelId(model) && supported.length > 0,
       contextWindow: 128000,
       supportsVision: model.includes('4o') || model.includes('claude'),
       supportsTools: true

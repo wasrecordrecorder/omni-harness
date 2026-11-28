@@ -1,7 +1,7 @@
 use crate::llm::capabilities::CapabilityRegistry;
 use crate::llm::key_pool::KeyPool;
 use crate::llm::request_compat::{
-    apply_retry_action, handle_provider_error, normalize_request, ChatRequest,
+    apply_retry_action, handle_provider_error_scoped, normalize_request, ChatRequest,
     ContentPart, MessageContent,
 };
 use crate::llm::{LlmError, StreamEvent, TokenUsage};
@@ -139,6 +139,10 @@ async fn stream_anthropic_inner(
 
         let caps = caps_registry.get(&request.model);
         normalize_request(&mut request, &caps);
+        if caps_registry.is_reasoning_in_cooldown(&target_url, &request.model) {
+            request.reasoning_effort = None;
+            request.thinking_budget = None;
+        }
 
         let mut system_text = String::new();
         let mut messages_payload: Vec<serde_json::Value> = Vec::new();
@@ -366,6 +370,23 @@ async fn stream_anthropic_inner(
                 last_t["cache_control"] = serde_json::json!({ "type": "ephemeral" });
             }
             payload["tools"] = serde_json::json!(mapped_tools);
+            if let Some(ref tc) = request.tool_choice {
+                let mapped_tc = match tc.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("required") | Some("any") => {
+                        if request.thinking_budget.is_some() {
+                            Some(serde_json::json!({ "type": "auto" }))
+                        } else {
+                            Some(serde_json::json!({ "type": "any" }))
+                        }
+                    }
+                    Some("auto") => Some(serde_json::json!({ "type": "auto" })),
+                    Some("none") => Some(serde_json::json!({ "type": "none" })),
+                    _ => None,
+                };
+                if let Some(val) = mapped_tc {
+                    payload["tool_choice"] = val;
+                }
+            }
         }
 
         let use_context_editing = is_native_anthropic && has_tool_results;
@@ -740,7 +761,7 @@ async fn stream_anthropic_inner(
 
         if status.as_u16() == 400 {
             if let Some(action) =
-                handle_provider_error(&error_body, 400, caps_registry, &request.model)
+                handle_provider_error_scoped(&error_body, 400, caps_registry, &target_url, &request.model)
             {
                 apply_retry_action(&mut request, &action);
                 let _ = sender

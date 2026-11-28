@@ -2934,7 +2934,7 @@ fn build_detected_model(id: &str, name: Option<&str>, raw: Option<&serde_json::V
             }
             if pstrs.iter().any(|p| p.contains("tools")) {
                 tools = true;
-            } else if !pstrs.is_empty() {
+            } else if !pstrs.is_empty() && !caps.supports_tools {
                 tools = false;
             }
         }

@@ -1,6 +1,6 @@
 use crate::llm::capabilities::CapabilityRegistry;
 use crate::llm::key_pool::KeyPool;
-use crate::llm::request_compat::{apply_retry_action, handle_provider_error, normalize_request, ChatRequest};
+use crate::llm::request_compat::{apply_retry_action, handle_provider_error_scoped, normalize_request, ChatRequest};
 use crate::llm::{LlmError, StreamEvent, TokenUsage};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -225,10 +225,23 @@ pub async fn stream_openai_chat(
         let api_key = key_pool.next_key_async(provider_name, base_url).await?;
         let caps = caps_registry.get(&request.model);
         normalize_request(&mut request, &caps);
+        if caps_registry.is_reasoning_in_cooldown(&target_url, &request.model) {
+            request.reasoning_effort = None;
+            request.thinking_budget = None;
+        }
+
+        let mut clean_messages = request.messages.clone();
+        for m in clean_messages.iter_mut() {
+            if let Some(ref mut tcs) = m.tool_calls {
+                for tc in tcs.iter_mut() {
+                    tc.thought_signature = None;
+                }
+            }
+        }
 
         let mut payload = serde_json::json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": clean_messages,
             "stream": true,
             "stream_options": { "include_usage": true },
         });
@@ -523,7 +536,7 @@ pub async fn stream_openai_chat(
 
         if status.as_u16() == 400 {
             if let Some(action) =
-                handle_provider_error(&error_body, 400, caps_registry, &request.model)
+                handle_provider_error_scoped(&error_body, 400, caps_registry, &target_url, &request.model)
             {
                 apply_retry_action(&mut request, &action);
                 let _ = sender

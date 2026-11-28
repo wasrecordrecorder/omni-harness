@@ -218,6 +218,8 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub call_type: String,
     pub function: FunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,7 +320,7 @@ pub fn normalize_request(req: &mut ChatRequest, caps: &ModelCapabilities) {
         req.tool_choice = None;
     }
 
-    if !caps.supports_reasoning && caps.family != ModelFamily::Custom {
+    if !caps.supports_reasoning {
         req.reasoning_effort = None;
         req.thinking_budget = None;
     }
@@ -385,6 +387,16 @@ pub fn handle_provider_error(
     caps_registry: &CapabilityRegistry,
     model: &str,
 ) -> Option<RetryAction> {
+    handle_provider_error_scoped(error_body, status, caps_registry, "", model)
+}
+
+pub fn handle_provider_error_scoped(
+    error_body: &str,
+    status: u16,
+    caps_registry: &CapabilityRegistry,
+    provider_scope: &str,
+    model: &str,
+) -> Option<RetryAction> {
     if status != 400 {
         return None;
     }
@@ -411,7 +423,7 @@ pub fn handle_provider_error(
         || body_low.contains("unsupported parameter: 'reasoning'")
         || body_low.contains("unknown parameter: 'thinking'")
     {
-        caps_registry.disable_reasoning(model);
+        caps_registry.disable_reasoning_scoped(provider_scope, model, 900);
         return Some(RetryAction::StripReasoning);
     }
 
