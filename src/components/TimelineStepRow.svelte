@@ -1,5 +1,6 @@
 <script lang="ts">
 import { slide } from 'svelte/transition';
+import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import Icon from './Icon.svelte';
 import FileToolIcon from './FileToolIcon.svelte';
 import { renderMarkdown } from '../lib/markdown';
@@ -16,7 +17,9 @@ import {
   parseImageFile,
   parseWriteFile,
   parseReadFile,
-  formatToolOutputReadable
+  formatToolOutputReadable,
+  isImageFilePath,
+  isNonTextToolRecord
 } from '../lib/timelineHelpers';
 
 let {
@@ -44,33 +47,33 @@ let {
 let thoughtDurationLabel = $derived.by(() => {
   if (step.kind !== 'thought') return '';
   if (isLastThoughtStreaming) return '';
-  const diff = Math.max(0, (step.finishedAt || nowMs || Date.now()) - step.startedAt);
+  const diff = Math.max(0, (step.finishedAt || nowMs || Date.now()) - (step.startedAt || 0));
   if (diff < 1000) return '1s';
   return formatDuration(diff, false);
 });
 
 let messageHtml = $derived.by(() => {
   if (step.kind !== 'message') return '';
-  return renderMarkdown(step.text);
+  return renderMarkdown(step.text || '');
 });
 
 let thoughtHtml = $derived.by(() => {
   if (step.kind !== 'thought' || !expanded) return '';
-  return renderMarkdown(step.text);
+  return renderMarkdown(step.text || '');
 });
 
 let toolInfo = $derived.by(() => {
-  if (step.kind !== 'tool') return null;
+  if (step.kind !== 'tool' || !step.record) return null;
   return formatToolLabel(step.record, isStreaming);
 });
 
 let toolEditMeta = $derived.by(() => {
-  if (step.kind !== 'tool') return null;
+  if (step.kind !== 'tool' || !step.record) return null;
   return extractEditTexts(step.record);
 });
 
 let expandedToolView = $derived.by(() => {
-  if (step.kind !== 'tool' || !expanded) return null;
+  if (step.kind !== 'tool' || !step.record || !expanded) return null;
   const call = step.record;
   const readableOut = formatToolOutputReadable(call);
   const genImg = parseGenerateImage(call);
@@ -79,10 +82,11 @@ let expandedToolView = $derived.by(() => {
   const readFile = parseReadFile(call);
   const toolImg = genImg?.dataUrl || imgFile?.dataUrl || extractToolImagePreview(call);
   const cu = parseComputerUse(call);
+  const toolNameLower = (call.toolName || '').toLowerCase();
   const isDiffTool =
-    call.toolName.toLowerCase().includes('edit') ||
-    call.toolName.toLowerCase().includes('write') ||
-    call.toolName.toLowerCase().includes('patch');
+    toolNameLower.includes('edit') ||
+    toolNameLower.includes('write') ||
+    toolNameLower.includes('patch');
   const miniDiff = !call.terminalData && (call.diff || isDiffTool) ? buildMiniDiffLines(call) : [];
   let skillHtml = '';
   if (call.toolName === 'tool_hub' && call.args?.action === 'load_skill' && call.output) {
@@ -96,7 +100,7 @@ let expandedToolView = $derived.by(() => {
   return { readableOut, genImg, imgFile, writeFile, readFile, toolImg, cu, miniDiff, skillHtml };
 });
 let fallbackPreviewContent = $derived.by(() => {
-  if (step.kind !== 'tool') return undefined;
+  if (step.kind !== 'tool' || !step.record) return undefined;
   const rf = parseReadFile(step.record);
   if (rf?.content) return rf.content;
   const wf = parseWriteFile(step.record);
@@ -124,7 +128,7 @@ let fallbackPreviewContent = $derived.by(() => {
       </button>
       {#if expanded && step.summary}
         <div
-          transition:slide|local={{ duration: 150 }}
+          in:slide|local={{ duration: 150 }}
           class="mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-mono text-[11px] text-[#8E8E95] whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto select-text"
         >
           {step.summary}
@@ -153,7 +157,7 @@ let fallbackPreviewContent = $derived.by(() => {
       </button>
       {#if expanded}
         <div
-          transition:slide|local={{ duration: 150 }}
+          in:slide|local={{ duration: 150 }}
           data-omni-thought-body=""
           class="thought-prose mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-sans text-[13.5px] text-[#8E8E95] leading-relaxed max-h-64 overflow-y-auto select-text"
         >
@@ -164,7 +168,10 @@ let fallbackPreviewContent = $derived.by(() => {
   {:else if toolInfo && toolEditMeta}
     {@const call = step.record}
     {@const isToolRunning = isStreaming && (call.status === 'running' || call.status === 'pending')}
-    {@const isFileTool = call.toolName.toLowerCase().includes('edit') || call.toolName.toLowerCase().includes('write') || call.toolName.toLowerCase().includes('read')}
+    {@const callNameLower = (call.toolName || '').toLowerCase()}
+    {@const isFileTool = callNameLower.includes('edit') || callNameLower.includes('write') || callNameLower.includes('read')}
+    {@const isImgTarget = Boolean(toolEditMeta.filePath) && (isImageFilePath(toolEditMeta.filePath) || Boolean(parseImageFile(call)))}
+    {@const isNonTextTarget = Boolean(toolEditMeta.filePath) && (isImgTarget || isNonTextToolRecord(call))}
     <div>
       <button
         type="button"
@@ -172,11 +179,11 @@ let fallbackPreviewContent = $derived.by(() => {
         class="w-full flex items-center gap-2 py-0.5 text-left group/step transition-colors"
         onclick={onToggle}
       >
-        <FileToolIcon name={String(call.args?.path || call.args?.Path || toolInfo.target || '')} toolName={call.toolName} class="w-3.5 h-3.5" />
+        <FileToolIcon name={String(call.args?.path || call.args?.Path || toolInfo.target || '')} toolName={call.toolName || ''} class="w-3.5 h-3.5" />
         <span class="font-sans text-[13.5px] truncate {isToolRunning ? 'shimmer-text' : 'text-[#A3A3AA] group-hover/step:text-[#EDEDEF]'}">
           {#if toolInfo.verb}{toolInfo.verb}{/if}
           {#if toolInfo.target}
-            {#if isFileTool && toolEditMeta.filePath}
+            {#if isFileTool && toolEditMeta.filePath && !isNonTextTarget}
               <span
                 role="button"
                 tabindex="0"
@@ -189,6 +196,24 @@ let fallbackPreviewContent = $derived.by(() => {
                   if (e.key === 'Enter') {
                     e.stopPropagation();
                     chatStore.openFilePreview(toolEditMeta.filePath, toolEditMeta.addedTexts, toolEditMeta.removedTexts, fallbackPreviewContent);
+                  }
+                }}
+              >{toolInfo.target}</span>
+            {:else if isFileTool && isImgTarget && toolEditMeta.filePath}
+              {@const parsedImg = parseImageFile(call)}
+              {@const previewSrc = parsedImg?.dataUrl || extractToolImagePreview(call) || convertFileSrc(toolEditMeta.filePath)}
+              <span
+                role="button"
+                tabindex="0"
+                class="{isToolRunning ? '' : 'text-[#D4D4D8] hover:text-white hover:underline'} {toolInfo.verb ? 'ml-1' : ''}"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (previewSrc) chatStore.openImagePreview(previewSrc, toolEditMeta.filePath);
+                }}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.stopPropagation();
+                    if (previewSrc) chatStore.openImagePreview(previewSrc, toolEditMeta.filePath);
                   }
                 }}
               >{toolInfo.target}</span>
@@ -219,7 +244,7 @@ let fallbackPreviewContent = $derived.by(() => {
 
       {#if expanded && expandedToolView}
         {@const { readableOut, genImg, imgFile, writeFile, readFile, toolImg, cu, miniDiff, skillHtml } = expandedToolView}
-        <div transition:slide|local={{ duration: 150 }} class="mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-mono text-[11px] text-[#8E8E95] space-y-1.5 select-text">
+        <div in:slide|local={{ duration: 150 }} class="mt-1 mb-1.5 pl-3 border-l border-white/[0.08] font-mono text-[11px] text-[#8E8E95] space-y-1.5 select-text">
           {#if genImg}
             <div class="rounded-[8px] border border-white/[0.08] bg-[#0E0E11] p-3 space-y-2.5">
               {#if genImg.dataUrl}

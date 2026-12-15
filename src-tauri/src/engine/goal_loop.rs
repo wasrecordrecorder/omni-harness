@@ -252,13 +252,30 @@ pub async fn evaluate_transcript(
     model_name: &str,
     condition: &str,
     history: &[ChatMessage],
+    contract: Option<&crate::engine::task_contract::TaskContract>,
 ) -> Result<EvaluatorVerdict, String> {
     let transcript = build_transcript_excerpt(history, 36_000);
     let system_prompt = "You are a Blind Goal Evaluator (Stop-Hook Judge). You have NO tools and NO filesystem access.\nEvaluate ONLY based on concrete evidence in the session transcript below (actual tool outputs, exit codes, test logs, file write confirmations).\nDo NOT trust unverified claims by the assistant like 'I fixed everything' or 'tests pass' unless the transcript shows the actual command execution and passing output.\nReturn STRICTLY valid JSON and nothing else:\n{\"verdict\":\"MET\"|\"NOT_YET_MET\"|\"IMPOSSIBLE\",\"reason\":\"concise technical explanation\"}";
 
+    let contract_block = contract
+        .filter(|c| !c.criteria.is_empty())
+        .map(|c| {
+            let lines: Vec<String> = c
+                .criteria
+                .iter()
+                .map(|cr| format!("- [{:?}] {}: {}", cr.status, cr.id, cr.description))
+                .collect();
+            format!(
+                "\n\nTASK BOARD STATUS (all_completed={}):\n{}",
+                c.is_all_criteria_passed(),
+                lines.join("\n")
+            )
+        })
+        .unwrap_or_default();
+
     let user_msg = format!(
-        "GOAL CONDITION:\n{}\n\nSESSION TRANSCRIPT:\n{}",
-        condition, transcript
+        "GOAL CONDITION:\n{}{}\n\nSESSION TRANSCRIPT:\n{}",
+        condition, contract_block, transcript
     );
 
     let req = ChatRequest {
@@ -270,7 +287,7 @@ pub async fn evaluate_transcript(
         temperature: Some(0.1),
         top_p: None,
         max_tokens: None,
-        max_completion_tokens: Some(1024),
+        max_completion_tokens: Some(4096),
         tools: None,
         tool_choice: None,
         reasoning_effort: None,
@@ -308,6 +325,9 @@ pub async fn evaluate_transcript(
                 if collected.trim().is_empty() {
                     return Err(e);
                 }
+            }
+            if collected.trim().is_empty() {
+                return Err("Evaluator returned empty response".to_string());
             }
             Ok(parse_evaluator_verdict(&collected))
         }

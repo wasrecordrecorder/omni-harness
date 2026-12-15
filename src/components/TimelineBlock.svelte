@@ -44,6 +44,12 @@ let pipelineExpanded = $state<boolean>(false);
 let userToggledPipeline = $state<boolean>(false);
 let prevStreamingState = false;
 
+let safeToolCalls = $derived(Array.isArray(toolCalls) ? toolCalls.filter(Boolean) : []);
+let hasIncompleteTool = $derived(
+  safeToolCalls.some((tc) => tc.status === 'paused' || tc.status === 'running' || tc.status === 'pending')
+);
+let showPausedResume = $derived(Boolean(paused && canResume && !isStreaming && !error && (!hasFinalContent || hasIncompleteTool)));
+
 $effect(() => {
   if (isStreaming && !prevStreamingState) {
     userToggledPipeline = false;
@@ -52,7 +58,7 @@ $effect(() => {
   prevStreamingState = isStreaming;
 
   if (!userToggledPipeline) {
-    if (canResume && (error || paused)) {
+    if (canResume && (error || showPausedResume)) {
       pipelineExpanded = true;
     } else if (!isStreaming || hasFinalContent) {
       pipelineExpanded = false;
@@ -115,8 +121,8 @@ $effect(() => {
 
 let normalizedSteps = $derived.by<TimelineStep[]>(() => {
   let list: TimelineStep[] = [];
-  if (steps && steps.length > 0) {
-    list = steps;
+  if (Array.isArray(steps) && steps.length > 0) {
+    list = steps.filter((s) => Boolean(s) && (s.kind !== 'tool' || Boolean(s.record)));
   } else {
     const fallback: TimelineStep[] = [];
     if (reasoningContent) {
@@ -128,7 +134,7 @@ let normalizedSteps = $derived.by<TimelineStep[]>(() => {
         finishedAt: finishedAt || Date.now()
       });
     }
-    for (const tc of toolCalls || []) {
+    for (const tc of safeToolCalls) {
       fallback.push({ kind: 'tool', record: tc });
     }
     list = fallback;
@@ -136,7 +142,7 @@ let normalizedSteps = $derived.by<TimelineStep[]>(() => {
   let hasInternal = false;
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
-    if (s.kind === 'tool' && s.record && isInternalArtifactTool(s.record.toolName, s.record.rawArgs || s.record.args)) {
+    if (s.kind === 'tool' && s.record && isInternalArtifactTool(s.record.toolName || '', s.record.rawArgs || s.record.args)) {
       hasInternal = true;
       break;
     }
@@ -144,7 +150,7 @@ let normalizedSteps = $derived.by<TimelineStep[]>(() => {
   if (!hasInternal) return list;
   return list.filter((s) => {
     if (s.kind === 'tool' && s.record) {
-      return !isInternalArtifactTool(s.record.toolName, s.record.rawArgs || s.record.args);
+      return !isInternalArtifactTool(s.record.toolName || '', s.record.rawArgs || s.record.args);
     }
     return true;
   });
@@ -155,7 +161,7 @@ let totalDurationLabel = $derived.by(() => {
   const diffMs =
     startedAt && end >= startedAt
       ? end - startedAt
-      : toolCalls.reduce((a, c) => a + (c.elapsedMs || 0), 0);
+      : safeToolCalls.reduce((a, c) => a + (c.elapsedMs || 0), 0);
   return formatDuration(diffMs, !isStreaming);
 });
 
@@ -175,7 +181,7 @@ function toggleStep(key: string) {
 }
 </script>
 
-{#if isStreaming || (paused && canResume) || normalizedSteps.length > 0 || (error && (canResume || error !== 'User canceled execution'))}
+{#if isStreaming || showPausedResume || normalizedSteps.length > 0 || (error && (canResume || error !== 'User canceled execution'))}
   {@const isCanceled = error === 'User canceled execution'}
   <div data-omni-timeline="" class="w-full my-1.5 text-[14.5px] select-none">
     {#if isStreaming && normalizedSteps.length === 0 && !error}
@@ -210,7 +216,7 @@ function toggleStep(key: string) {
               </span>
             {/if}
           </span>
-        {:else if paused}
+        {:else if showPausedResume}
           <span class="font-sans text-[14px] font-medium text-[#D4D4D8]">Paused · {totalDurationLabel}</span>
         {:else}
           <span class="font-sans text-[14px] font-medium">{themeStore.t('worked_for', 'Worked for')} {totalDurationLabel}</span>
@@ -223,7 +229,7 @@ function toggleStep(key: string) {
       </button>
 
       {#if pipelineExpanded}
-        <div transition:slide|local={{ duration: 150 }} class="mt-1 pl-3 space-y-1">
+        <div in:slide|local={{ duration: 150 }} class="mt-1 pl-3 space-y-1">
           {#each normalizedSteps as step, idx (`${step.kind === 'tool' ? step.record?.toolCallId || 'tool' : step.id || step.kind}:${idx}`)}
             {@const stepKey = step.kind === 'tool' ? `tool:${step.record?.toolCallId || idx}:${idx}` : `${step.kind}:${step.id || idx}:${idx}`}
             {@const isLastThoughtStreaming = step.kind === 'thought' && isStreaming && idx === normalizedSteps.length - 1}
@@ -240,7 +246,7 @@ function toggleStep(key: string) {
             />
           {/each}
 
-          {#if paused && canResume && !isStreaming && !error}
+          {#if showPausedResume}
             <div class="pt-1 flex items-center gap-2">
               <span class="font-sans text-[12px] text-[#8E8E95]">Работа на паузе</span>
               <button
@@ -299,7 +305,7 @@ function toggleStep(key: string) {
                         class="px-2 py-0.5 rounded-[5px] bg-[#EDEDEF] hover:bg-white text-[11px] font-sans font-medium text-[#111113] transition-colors"
                         onclick={onContinue}
                       >
-                        П��одолжить
+                        Продолжить
                       </button>
                       <button
                         type="button"
@@ -314,7 +320,7 @@ function toggleStep(key: string) {
               </div>
               {#if showErrorTrace && !isCanceled}
                 <div
-                  transition:slide|local={{ duration: 150 }}
+                  in:slide|local={{ duration: 150 }}
                   class="mt-1 mb-1 pl-3 border-l border-[#F87171]/25 font-mono text-[11px] text-[#A3A3AA] whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-text"
                 >
                   {error}
@@ -324,7 +330,7 @@ function toggleStep(key: string) {
           {/if}
         </div>
       {/if}
-    {:else if paused && canResume && !isStreaming && !error}
+    {:else if showPausedResume}
       <div class="flex items-center gap-2 py-1">
         <span class="font-sans text-[12.5px] text-[#8E8E95]">Paused · {totalDurationLabel}</span>
         <button
@@ -396,7 +402,7 @@ function toggleStep(key: string) {
         </div>
         {#if showErrorTrace && !isCanceled}
           <div
-            transition:slide|local={{ duration: 150 }}
+            in:slide|local={{ duration: 150 }}
             class="mt-1 mb-1 pl-3 border-l border-[#F87171]/25 font-mono text-[11px] text-[#A3A3AA] whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-text"
           >
             {error}

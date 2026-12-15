@@ -38,12 +38,13 @@ let diffSummaryExpanded = $state<boolean>(false);
 let confirmRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 let hasHeavyHistory = $derived(
-  (message.toolCalls && message.toolCalls.some((tc) => !isInternalArtifactTool(tc.toolName, tc.rawArgs || tc.args))) ||
+  (Array.isArray(message.toolCalls) && message.toolCalls.some((tc) => tc && !isInternalArtifactTool(tc.toolName || '', tc.rawArgs || tc.args))) ||
   (() => {
-    if (!message.steps) return false;
+    if (!Array.isArray(message.steps)) return false;
     let cnt = 0;
     for (const s of message.steps) {
-      if ((s.kind === 'tool' && !isInternalArtifactTool(s.record.toolName, s.record.rawArgs || s.record.args)) || s.kind === 'thought') {
+      if (!s) continue;
+      if ((s.kind === 'tool' && s.record && !isInternalArtifactTool(s.record.toolName || '', s.record.rawArgs || s.record.args)) || s.kind === 'thought') {
         if (++cnt > 1) return true;
       }
     }
@@ -73,28 +74,43 @@ let userBoxEl = $state<HTMLDivElement | null>(null);
 let userFullHeight = $state<number>(600);
 
 let isLongUserMessage = $derived(
-  message.role === 'user' && (message.content.length > 320 || message.content.split('\n').length > 6)
+  message.role === 'user' && typeof message.content === 'string' && (message.content.length > 320 || message.content.split('\n').length > 6)
 );
 
 let splitPipeline = $derived.by(() => {
   if (message.role !== 'assistant') {
     return { timelineSteps: [], finalContent: '' };
   }
-  const rawSteps = message.steps || [];
-  const allSteps = rawSteps.filter((s) => s.kind !== 'tool' || !isInternalArtifactTool(s.record?.toolName || '', s.record?.rawArgs || s.record?.args));
+  const msgContent = typeof message.content === 'string' ? message.content : '';
+  const rawSteps = Array.isArray(message.steps) ? message.steps.filter(Boolean) : [];
+  const allSteps = rawSteps.filter((s) => s.kind !== 'tool' || (Boolean(s.record) && !isInternalArtifactTool(s.record?.toolName || '', s.record?.rawArgs || s.record?.args)));
+  const isInterrupted = Boolean(message.error) || Boolean(message.paused);
+  if (isInterrupted) {
+    if (allSteps.length > 0) {
+      return { timelineSteps: allSteps, finalContent: '' };
+    }
+    if (msgContent.trim()) {
+      return {
+        timelineSteps: [{ kind: 'message' as const, id: `${message.id}-partial`, text: msgContent }],
+        finalContent: ''
+      };
+    }
+    return { timelineSteps: [], finalContent: '' };
+  }
   if (allSteps.length === 0) {
-    return { timelineSteps: [], finalContent: message.content };
+    return { timelineSteps: [], finalContent: msgContent };
   }
   const last = allSteps[allSteps.length - 1];
   const hasWork = allSteps.some((s) => s.kind === 'thought' || s.kind === 'tool');
   if (!hasWork) {
-    return { timelineSteps: [], finalContent: message.content };
+    return { timelineSteps: [], finalContent: msgContent };
   }
   if (!message.streaming && last && last.kind === 'message') {
-    return { timelineSteps: allSteps.slice(0, -1), finalContent: last.text };
+    return { timelineSteps: allSteps.slice(0, -1), finalContent: last.text || '' };
   }
-  if (!message.streaming && message.content && message.content.trim()) {
-    return { timelineSteps: allSteps, finalContent: message.content };
+  const hasAnyMessageStep = allSteps.some((s) => s.kind === 'message');
+  if (!message.streaming && !hasAnyMessageStep && msgContent && msgContent.trim()) {
+    return { timelineSteps: allSteps, finalContent: msgContent };
   }
   return { timelineSteps: allSteps, finalContent: '' };
 });
@@ -103,12 +119,12 @@ let turnDiffSummary = $derived.by(() => {
   if (message.role !== 'assistant' || message.streaming) {
     return null;
   }
-  const calls = message.toolCalls || [];
+  const calls = Array.isArray(message.toolCalls) ? message.toolCalls : [];
   const byPath = new Map<string, { path: string; fileName: string; dirPath: string; added: number; removed: number }>();
   const snapshotIds: string[] = [];
 
   for (const tc of calls) {
-    if (tc.status !== 'success') continue;
+    if (!tc || tc.status !== 'success') continue;
     if (tc.toolName !== 'edit_file' && tc.toolName !== 'write_file' && tc.toolName !== 'patch_file') continue;
     if (!tc.output) continue;
     try {
@@ -269,7 +285,6 @@ function saveEditing() {
     isEditing = false;
   }
 }
-
 
 function formatFriendlyError(raw: string): string {
   const statusMatch = raw.match(/HTTP\s*(?:error\s*)?(\d{3})/i);
@@ -573,7 +588,6 @@ function handleContainerClick(event: MouseEvent) {
       {/if}
 
       {#if splitPipeline.finalContent}
-        <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
         <div
           data-omni-message-prose=""
           class="markdown-prose font-sans text-[15px] text-[#EDEDEF] leading-relaxed select-text"
@@ -604,8 +618,6 @@ function handleContainerClick(event: MouseEvent) {
           {/each}
         </div>
       {/if}
-
-
 
       {#if turnDiffSummary}
         <div class="mt-2.5 rounded-[8px] bg-[#121215] border border-white/[0.08] overflow-hidden">
@@ -641,7 +653,7 @@ function handleContainerClick(event: MouseEvent) {
           </div>
 
           {#if diffSummaryExpanded}
-            <div transition:slide|local={{ duration: 150 }} class="border-t border-white/[0.06] divide-y divide-white/[0.04]">
+            <div in:slide|local={{ duration: 150 }} class="border-t border-white/[0.06] divide-y divide-white/[0.04]">
               {#each turnDiffSummary.files as f (f.path)}
                 <button
                   type="button"
