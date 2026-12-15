@@ -241,9 +241,9 @@ impl SingleAgentRunner {
     ) -> (Value, Value) {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
         let parse_status = |s: &str| -> CriterionStatus {
-            match s.to_lowercase().as_str() {
-                "in_progress" | "active" | "running" => CriterionStatus::InProgress,
-                "completed" | "done" | "pass" => CriterionStatus::Pass,
+            match s.trim().to_lowercase().as_str() {
+                "in_progress" | "in-progress" | "active" | "running" => CriterionStatus::InProgress,
+                "completed" | "complete" | "done" | "pass" | "passed" | "finished" | "verified" | "resolved" => CriterionStatus::Pass,
                 "failed" | "fail" | "error" => CriterionStatus::Fail,
                 "blocked" => CriterionStatus::Blocked,
                 _ => CriterionStatus::Pending,
@@ -335,15 +335,30 @@ impl SingleAgentRunner {
                 }
             }
             "update" | "toggle" => {
-                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let new_st = args.get("status").and_then(|v| v.as_str()).map(parse_status);
                 if let Some(c) = contract.as_mut() {
-                    if let Some(item) = c.criteria.iter_mut().find(|cr| cr.id == id) {
-                        item.status = new_st.unwrap_or(if item.status == CriterionStatus::Pass {
-                            CriterionStatus::Pending
-                        } else {
-                            CriterionStatus::Pass
-                        });
+                    let apply_update = |c: &mut TaskContract, raw_id: &str, new_st: Option<CriterionStatus>| {
+                        let target_id = raw_id.trim();
+                        if target_id.is_empty() {
+                            return;
+                        }
+                        if let Some(item) = c.criteria.iter_mut().find(|cr| cr.id == target_id || cr.id.eq_ignore_ascii_case(target_id)) {
+                            item.status = new_st.unwrap_or(if item.status == CriterionStatus::Pass {
+                                CriterionStatus::Pending
+                            } else {
+                                CriterionStatus::Pass
+                            });
+                        }
+                    };
+                    if let Some(arr) = args.get("items").and_then(|v| v.as_array()) {
+                        for entry in arr {
+                            let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let new_st = entry.get("status").and_then(|v| v.as_str()).map(parse_status);
+                            apply_update(c, id, new_st);
+                        }
+                    } else {
+                        let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let new_st = args.get("status").and_then(|v| v.as_str()).map(parse_status);
+                        apply_update(c, id, new_st);
                     }
                 }
             }
@@ -456,6 +471,7 @@ impl SingleAgentRunner {
             if let Ok(json) = serde_json::to_string(history) {
                 let _ = d.save_checkpoint(chat_id, &json);
                 let _ = d.save_checkpoint(&format!("full_ctx:{}", chat_id), &json);
+                d.checkpoint_wal();
             }
         }
     }
@@ -642,6 +658,13 @@ impl SingleAgentRunner {
         }
 
         let trimmed_prompt = user_prompt.trim();
+        if !resume && !trimmed_prompt.starts_with("[Goal Stop-Hook Feedback") {
+            if let Some(c) = contract.as_ref() {
+                if c.is_all_criteria_passed() {
+                    *contract = None;
+                }
+            }
+        }
         if trimmed_prompt.starts_with("/compact") {
             let custom_instr = trimmed_prompt.strip_prefix("/compact").map(|s| s.trim());
             let before_tokens = count_context_tokens(model_name, caps.family, history, &available_tools, db);
@@ -993,11 +1016,19 @@ impl SingleAgentRunner {
                 _ => (None, None),
             };
             Self::sanitize_resumed_history(&mut projection);
-            let req_tool_choice = if pending_forced_tool_choice && !available_tools.is_empty() {
+            let force_tools_now = pending_forced_tool_choice && !available_tools.is_empty();
+            let req_tool_choice = if force_tools_now {
                 pending_forced_tool_choice = false;
                 Some(serde_json::json!("required"))
             } else {
                 None
+            };
+            let is_anthropic_proto = api_protocol == Some("anthropic")
+                || caps.family == crate::llm::capabilities::ModelFamily::Anthropic;
+            let req_thinking_budget = if force_tools_now && is_anthropic_proto {
+                None
+            } else {
+                budget_opt
             };
             let mut chat_req = ChatRequest {
                 model: model_name.to_string(),
@@ -1013,7 +1044,7 @@ impl SingleAgentRunner {
                 },
                 tool_choice: req_tool_choice,
                 reasoning_effort: eff_opt.clone(),
-                thinking_budget: budget_opt,
+                thinking_budget: req_thinking_budget,
                 response_format: None,
                 prompt_cache_key: Some(cache_key.clone()),
                 stream: true,
@@ -1479,7 +1510,7 @@ impl SingleAgentRunner {
                     return Err(msg);
                 }
 
-                if tools_called_this_turn == 0 && !available_tools.is_empty() && grounding_retries < 2 && session.is_active() {
+                if tools_called_this_turn == 0 && !available_tools.is_empty() && session.is_active() && !user_prompt.trim_start().starts_with("[Goal Stop-Hook Feedback") {
                     let resp_text = history.last().map(|m| m.content.as_text_lossy()).unwrap_or_default();
                     let expect_reasoning_stream = eff_opt.as_deref() == Some("high")
                         && caps.supports_reasoning
@@ -1493,36 +1524,51 @@ impl SingleAgentRunner {
                         expect_reasoning_stream,
                     );
                     if decision.should_retry {
-                        grounding_retries += 1;
-                        history.pop();
-                        session.clear_streaming_buffers();
-                        Self::sync_live_and_checkpoint(session, db, chat_id, history);
-                        let _ = event_sender.send(StreamEvent::TurnBufferReset).await;
-                        pending_forced_tool_choice = decision.require_tool_choice;
-                        history.push(ChatMessage {
-                            role: "user".to_string(),
-                            content: MessageContent::Text(decision.nudge_message.clone()),
-                            name: Some("ephemeral_grounding_nudge".to_string()),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                        });
-                        crate::logger::warn(
-                            "SingleAgent",
-                            &format!(
-                                "Grounding gate triggered on turn {} ({}/2) model={}: {}",
-                                turn_seq, grounding_retries, model_name, decision.reason
-                            ),
-                        );
-                        let _ = event_sender
-                            .send(StreamEvent::RetryNotice {
-                                reason: decision.reason,
-                                attempt: grounding_retries,
-                                model: model_name.to_string(),
-                            })
-                            .await;
-                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                        continue;
+                        if grounding_retries < 2 {
+                            grounding_retries += 1;
+                            history.pop();
+                            session.clear_streaming_buffers();
+                            Self::sync_live_and_checkpoint(session, db, chat_id, history);
+                            let _ = event_sender.send(StreamEvent::TurnBufferReset).await;
+                            pending_forced_tool_choice = decision.require_tool_choice;
+                            history.push(ChatMessage {
+                                role: "user".to_string(),
+                                content: MessageContent::Text(decision.nudge_message.clone()),
+                                name: Some("ephemeral_grounding_nudge".to_string()),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: None,
+                            });
+                            crate::logger::warn(
+                                "SingleAgent",
+                                &format!(
+                                    "Grounding gate triggered on turn {} ({}/2) model={}: {}",
+                                    turn_seq, grounding_retries, model_name, decision.reason
+                                ),
+                            );
+                            let _ = event_sender
+                                .send(StreamEvent::RetryNotice {
+                                    reason: decision.reason,
+                                    attempt: grounding_retries,
+                                    model: model_name.to_string(),
+                                })
+                                .await;
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            continue;
+                        } else if decision.require_tool_choice {
+                            history.pop();
+                            history.retain(|m| m.name.as_deref() != Some("ephemeral_grounding_nudge"));
+                            session.clear_streaming_buffers();
+                            Self::sync_live_and_checkpoint(session, db, chat_id, history);
+                            let _ = event_sender.send(StreamEvent::TurnBufferReset).await;
+                            let err_msg = "Model claimed work or promised action without executing any tools".to_string();
+                            crate::logger::error_with_trace(
+                                "SingleAgent",
+                                &format!("{} (model={}, turn={})", err_msg, model_name, turn_seq),
+                            );
+                            let _ = event_sender.send(StreamEvent::Error { error: err_msg.clone() }).await;
+                            return Err(err_msg);
+                        }
                     }
                 }
 
@@ -1962,15 +2008,6 @@ Complete all remaining items and mark each one as completed via task_board(actio
                     continue;
                 }
 
-                if tool_name == "wait" {
-                    if let Some(wmsg) = parsed_args.get("message").and_then(|v| v.as_str()).filter(|m| !m.trim().is_empty()) {
-                        let _ = event_sender
-                            .send(StreamEvent::ContentDelta {
-                                delta: format!("\n{}\n", wmsg.trim()),
-                            })
-                            .await;
-                    }
-                }
                 if tool_name == "enter_plan_mode" && (tools.is_plan_mode_locked() || tools.is_plan_mode() || plan_mode_entries >= 1) {
                     let err_msg = if tools.is_plan_mode_locked() {
                         "Plan Mode entry blocked: plan was already approved for execution. Proceed directly with implementation."
@@ -2629,11 +2666,30 @@ Complete all remaining items and mark each one as completed via task_board(actio
             "начинаю анализ",
             "начинаю работу",
             "приступаю к",
+            "выполняю",
+            "компилирую",
+            "собираю",
+            "запускаю",
+            "проверяю",
+            "обновляю",
+            "патчу",
+            "применяю",
+            "исправляю",
+            "редактирую",
+            "анализирую",
             "let me check",
             "let me inspect",
             "i will check",
             "i'll inspect",
             "i will fix",
+            "compiling",
+            "building",
+            "running",
+            "checking",
+            "fixing",
+            "updating",
+            "patching",
+            "applying",
         ]
         .iter()
         .any(|pat| r_low.contains(pat));
@@ -2644,11 +2700,26 @@ Complete all remaining items and mark each one as completed via task_board(actio
             "пофикшено",
             "пофикшен",
             "сделано",
+            "всё сделал",
+            "все сделал",
+            "готово",
+            "выполнено",
+            "выполнил",
             "реализовано",
             "добавлено",
             "изменено",
             "удалено",
             "скомпилировано",
+            "собрано",
+            "собрал",
+            "проверено",
+            "проверил",
+            "обновлено",
+            "обновил",
+            "поправил",
+            "внёс изменения",
+            "внес изменения",
+            "задача выполнена",
             "запушено",
             "закоммичено",
             "0 errors",
@@ -2657,6 +2728,10 @@ Complete all remaining items and mark each one as completed via task_board(actio
             "all tests passed",
             "fixed",
             "implemented",
+            "completed",
+            "built",
+            "updated",
+            "applied",
             "committed and pushed",
         ]
         .iter()
@@ -2690,7 +2765,8 @@ Complete all remaining items and mark each one as completed via task_board(actio
             };
         }
 
-        if prompt_demands_tools && response_chars > 140 {
+        let is_clarifying_question = response_text.trim().ends_with('?');
+        if prompt_demands_tools && !is_clarifying_question && response_chars > 60 {
             return GroundingGateDecision {
                 should_retry: true,
                 require_tool_choice: true,
@@ -2699,7 +2775,7 @@ Complete all remaining items and mark each one as completed via task_board(actio
             };
         }
 
-        if expect_reasoning_stream && reasoning_chars == 0 && response_chars > 220 {
+        if expect_reasoning_stream && reasoning_chars == 0 && response_chars > 120 {
             return GroundingGateDecision {
                 should_retry: true,
                 require_tool_choice: false,

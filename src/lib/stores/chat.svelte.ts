@@ -4,6 +4,7 @@ import type { ToolExecutionRecord } from '../toolMapper';
 import { formatToolExecution, isInternalArtifactTool } from '../toolMapper';
 import { settingsStore, resolveModelForReasoning, resolveValidModelForProvider, findModelGroup, isImageGenerationModel, type ReasoningLevel } from './settings.svelte';
 import { workspaceStore } from './workspace.svelte';
+import { isNonTextFilePath } from '../timelineHelpers';
 
 export interface ChatAttachment {
   id: string;
@@ -543,9 +544,20 @@ class ChatStore {
         if (m.statusText === 'Paused') m.statusText = undefined;
         changed = true;
       }
+      const hasRunningTools =
+        (Array.isArray(m.toolCalls) &&
+          m.toolCalls.some((tc: any) => tc && (tc.status === 'running' || tc.status === 'pending' || tc.status === 'paused'))) ||
+        (Array.isArray(m.steps) &&
+          m.steps.some(
+            (st: any) =>
+              st?.kind === 'tool' &&
+              st.record &&
+              (st.record.status === 'running' || st.record.status === 'pending' || st.record.status === 'paused')
+          ));
+      const hasFinalText = typeof m.content === 'string' && m.content.trim().length > 0;
       if (m.streaming && !isCurrentlyStreaming) {
         m.streaming = false;
-        if (isLastMsg && m.role === 'assistant') {
+        if (isLastMsg && m.role === 'assistant' && (!hasFinalText || hasRunningTools)) {
           m.paused = true;
           m.statusText = 'Paused';
         } else {
@@ -553,13 +565,17 @@ class ChatStore {
           if (m.statusText === 'Paused') m.statusText = undefined;
         }
         const lastToolEnd = Array.isArray(m.toolCalls)
-          ? m.toolCalls.reduce((mx: number, tc: any) => Math.max(mx, tc.finishedAt || tc.startedAt || 0), 0)
+          ? m.toolCalls.reduce((mx: number, tc: any) => Math.max(mx, tc?.finishedAt || tc?.startedAt || 0), 0)
           : 0;
         const lastThoughtEnd = Array.isArray(m.steps)
-          ? m.steps.reduce((mx: number, st: any) => Math.max(mx, st.finishedAt || st.startedAt || 0), 0)
+          ? m.steps.reduce((mx: number, st: any) => Math.max(mx, st?.finishedAt || st?.startedAt || 0), 0)
           : 0;
         m.finishedAt = m.finishedAt || Math.max(lastToolEnd, lastThoughtEnd) || m.startedAt || m.createdAt;
-        this.finalizeRunningTools(m, isLastMsg ? 'paused' : 'cancelled');
+        this.finalizeRunningTools(m, isLastMsg && (!hasFinalText || hasRunningTools) ? 'paused' : 'cancelled');
+        changed = true;
+      } else if (!m.streaming && m.paused && m.role === 'assistant' && hasFinalText && !hasRunningTools) {
+        m.paused = false;
+        if (m.statusText === 'Paused') m.statusText = undefined;
         changed = true;
       }
     }
@@ -612,8 +628,23 @@ class ChatStore {
 
   public openFilePreview(path: string, addedTexts?: string[], removedTexts?: string[], fallbackContent?: string, targetChatId?: string): void {
     const cid = targetChatId || this.activeChatId;
-    if (!cid) return;
+    if (!cid || !path || isNonTextFilePath(path)) return;
     this.filePreviewByChat[cid] = { path, addedTexts, removedTexts, fallbackContent };
+  }
+
+  private shouldBlockQueueOnError(errText?: string): boolean {
+    if (!errText) return false;
+    const msg = errText.trim();
+    if (!msg) return false;
+    if (msg === 'User canceled execution') return true;
+    if (
+      /запрос заблокирован фильтром|policy_violation|content[_ ]filter|blocked by filter|finish_reason[:\s"]+safety|safety filter|refusal|Model finished turn with empty response|Model claimed work or promised action without executing any tools|Anti-Loop Circuit Breaker/i.test(
+        msg
+      )
+    ) {
+      return false;
+    }
+    return true;
   }
 
   public closeFilePreview(targetChatId?: string): void {
@@ -1781,14 +1812,14 @@ class ChatStore {
       const runSave = () => {
         if (this.disposed) return;
         this.saveLocalOnly(chatId);
-        this.syncStreamingCheckpointToDb(chatId, 12000);
+        this.syncStreamingCheckpointToDb(chatId, 3500);
       };
       if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-        (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback(runSave, { timeout: 2500 });
+        (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback(runSave, { timeout: 1000 });
       } else {
         runSave();
       }
-    }, 15000);
+    }, 2000);
   }
 
   private takeSmoothSlice(buf: string): [string, string] {
@@ -2103,23 +2134,75 @@ class ChatStore {
                 .then((snap) => {
                   if (!snap || stale() || snap.updatedAt < (session?.updatedAt || 0)) return;
                   const cur = this.messagesByChat[id] || [];
-                  if (snap.recovered || this.scoreMessageList(snap.msgs) > this.scoreMessageList(cur) + 20) {
-                    const byId = new Map(cur.map((m) => [m.id, m]));
-                    const merged = snap.msgs.map((sm, idx) => {
-                      const prev = byId.get(sm.id) || (cur[idx]?.role === sm.role ? cur[idx] : undefined);
-                      if (!prev) return sm;
-                      return {
-                        ...sm,
-                        startedAt: prev.startedAt || sm.startedAt,
-                        finishedAt: prev.finishedAt && (!sm.paused || idx < snap.msgs.length - 1) ? prev.finishedAt : sm.finishedAt,
-                        attachments: sm.attachments || prev.attachments
-                      };
-                    });
-                    this.messagesByChat[id] = merged;
-                    this.saveChatMessagesToStorage(id, merged);
-                    if (snap.recovered) {
-                      void this.saveSessions(id, true, false);
+                  const curScore = this.scoreMessageList(cur);
+                  const snapScore = this.scoreMessageList(snap.msgs);
+                  const curUserCount = cur.filter((m) => m.role === 'user').length;
+                  const snapUserCount = snap.msgs.filter((m) => m.role === 'user').length;
+                  const snapHasMoreData = snapScore > curScore + 20;
+                  if (!snapHasMoreData && (!snap.recovered || snapUserCount < curUserCount)) return;
+                  if (snapUserCount < curUserCount && !snapHasMoreData) return;
+
+                  const usedCurIndices = new Set<number>();
+                  let lastMatchedCurIdx = -1;
+                  const matchPrev = (sm: ChatMessage): ChatMessage | undefined => {
+                    for (let i = 0; i < cur.length; i++) {
+                      if (!usedCurIndices.has(i) && cur[i].id === sm.id) {
+                        usedCurIndices.add(i);
+                        if (i > lastMatchedCurIdx) lastMatchedCurIdx = i;
+                        return cur[i];
+                      }
                     }
+                    const smText = (sm.content || '').trim();
+                    if (smText) {
+                      for (let i = Math.max(0, lastMatchedCurIdx + 1); i < cur.length; i++) {
+                        if (usedCurIndices.has(i) || cur[i].role !== sm.role) continue;
+                        const ct = (cur[i].content || '').trim();
+                        if (ct && (ct === smText || ct.startsWith(smText) || smText.startsWith(ct))) {
+                          usedCurIndices.add(i);
+                          if (i > lastMatchedCurIdx) lastMatchedCurIdx = i;
+                          return cur[i];
+                        }
+                      }
+                    }
+                    return undefined;
+                  };
+
+                  const merged: ChatMessage[] = snap.msgs.map((sm, idx) => {
+                    const prev = matchPrev(sm);
+                    if (!prev) return sm;
+                    const smStepsLen = sm.steps?.length || 0;
+                    const prevStepsLen = prev.steps?.length || 0;
+                    const prevToolsLen = prev.toolCalls?.length || 0;
+                    const smToolsLen = sm.toolCalls?.length || 0;
+                    const snapAddedWork = smStepsLen > prevStepsLen || smToolsLen > prevToolsLen;
+                    const keepPrevSteps = prevStepsLen > 0 && prevStepsLen >= smStepsLen && prevToolsLen >= smToolsLen;
+                    return {
+                      ...sm,
+                      id: prev.id,
+                      createdAt: prev.createdAt || sm.createdAt,
+                      startedAt: prev.startedAt || sm.startedAt,
+                      finishedAt: prev.finishedAt && (!snapAddedWork || idx < snap.msgs.length - 1) ? prev.finishedAt : sm.finishedAt,
+                      steps: keepPrevSteps ? prev.steps : sm.steps,
+                      toolCalls: keepPrevSteps ? prev.toolCalls : sm.toolCalls,
+                      todos: sm.todos || prev.todos,
+                      tokenUsage: sm.tokenUsage || prev.tokenUsage,
+                      snapshotId: sm.snapshotId || prev.snapshotId,
+                      modifiedFiles: sm.modifiedFiles || prev.modifiedFiles,
+                      attachments: sm.attachments || prev.attachments
+                    };
+                  });
+
+                  for (let i = lastMatchedCurIdx + 1; i < cur.length; i++) {
+                    if (!usedCurIndices.has(i) && cur[i].role !== 'system') {
+                      merged.push(cur[i]);
+                    }
+                  }
+
+                  const normalized = this.normalizeLoadedMessages(id, merged).msgs;
+                  this.messagesByChat[id] = normalized;
+                  this.saveChatMessagesToStorage(id, normalized);
+                  if (snap.recovered) {
+                    void this.saveSessions(id, true, false);
                   }
                 })
                 .catch(() => {})
@@ -2247,6 +2330,7 @@ class ChatStore {
     this.messagesByChat[chatId].push(assistantMessage);
     this.saveLocalOnly(chatId);
     this.telegramTurns.delete(chatId);
+    void this.saveSessions(chatId, true, true);
     this.activeStreamMsgIdByChat[chatId] = assistantMsgId;
     this.streamingChats[chatId] = true;
     this.streamTokenCountByChat[chatId] = 0;
@@ -2301,13 +2385,14 @@ class ChatStore {
         this.finalizeRunningTools(list[idx], failed ? 'error' : 'success');
       }
       if (isCurrentStream) {
-        failed ||= Boolean(list[idx]?.error);
-        if (!failed && this.activeChatId !== chatId) {
+        const endErr = idx !== -1 ? list[idx]?.error : undefined;
+        const blockQueue = failed || this.shouldBlockQueueOnError(endErr);
+        if (!failed && !endErr && this.activeChatId !== chatId) {
           const s = this.sessions.find((x) => x.id === chatId);
           if (s) s.hasUnreadCompletion = true;
         }
         await this.saveSessions(chatId);
-        if (!queued && !failed) await this.processNextInQueue(chatId);
+        if (!queued && !blockQueue) await this.processNextInQueue(chatId);
       }
     }
   }
@@ -2688,7 +2773,10 @@ class ChatStore {
           sess.updatedAt = Date.now();
         }
         await this.saveSessions(chatId);
-        if (!failed && !targetMsg.error) await this.processNextInQueue(chatId);
+        const blockQueue = failed || this.shouldBlockQueueOnError(targetMsg.error);
+        if (!blockQueue) {
+          await this.processNextInQueue(chatId);
+        }
       }
     }
   }
@@ -2932,7 +3020,7 @@ class ChatStore {
         await this.refreshQueue(cid);
       }
       const last = this.messagesByChat[cid]?.at(-1);
-      if (last?.role === 'assistant' && !last.error && !this.canceledMsgIds.has(last.id)) {
+      if (last?.role === 'assistant' && !this.shouldBlockQueueOnError(last.error) && !this.canceledMsgIds.has(last.id)) {
         await this.processNextInQueue(cid);
       }
     } catch (err) {
@@ -3139,6 +3227,7 @@ class ChatStore {
         currentAssistantMsg.steps.push({ kind: 'tool', record });
       }
       this.saveLocalOnly(cid);
+      this.syncStreamingCheckpointToDb(cid, 2500);
     } else if (event.type === 'tool_output_delta') {
       const chunk = event.chunk || '';
       if (!chunk) return;
@@ -3182,7 +3271,7 @@ class ChatStore {
         toolsLen: (currentAssistantMsg.toolCalls || []).length
       };
       this.saveLocalOnly(cid);
-      this.syncStreamingCheckpointToDb(cid, 5000);
+      this.syncStreamingCheckpointToDb(cid, 2500);
     } else if (event.type === 'done') {
       currentAssistantMsg.imageGenerating = false;
       delete this.turnSnapshotByChat[cid];

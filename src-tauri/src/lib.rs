@@ -1281,14 +1281,38 @@ pub(crate) fn history_to_ui_json(
     let mut active_assistant: Option<serde_json::Value> = None;
     let mut cached_cursor: usize = 0;
 
-    let find_cached_match = |role: &str, text_hint: &str, cursor: &mut usize| -> Option<serde_json::Value> {
+    let find_cached_match = |role: &str, text_hint: &str, tool_ids: &[String], cursor: &mut usize| -> Option<serde_json::Value> {
         let hint_trimmed = text_hint.trim();
-        for idx in *cursor..cached_arr.len() {
-            let cm = &cached_arr[idx];
-            if cm.get("role").and_then(|v| v.as_str()) != Some(role) {
-                continue;
+        if !tool_ids.is_empty() {
+            for idx in *cursor..cached_arr.len() {
+                let cm = &cached_arr[idx];
+                if cm.get("role").and_then(|v| v.as_str()) != Some(role) {
+                    continue;
+                }
+                let matches_tool = cm
+                    .get("toolCalls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|tc| {
+                            tc.get("toolCallId")
+                                .and_then(|v| v.as_str())
+                                .map(|id| tool_ids.iter().any(|tid| tid == id))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                if matches_tool {
+                    *cursor = idx + 1;
+                    return Some(cm.clone());
+                }
             }
-            if !hint_trimmed.is_empty() {
+        }
+        if !hint_trimmed.is_empty() {
+            for idx in *cursor..cached_arr.len() {
+                let cm = &cached_arr[idx];
+                if cm.get("role").and_then(|v| v.as_str()) != Some(role) {
+                    continue;
+                }
                 let cm_content = cm.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let same_prefix = cm_content == hint_trimmed
                     || (!cm_content.is_empty() && (hint_trimmed.starts_with(cm_content) || cm_content.starts_with(hint_trimmed)));
@@ -1298,10 +1322,15 @@ pub(crate) fn history_to_ui_json(
                 }
             }
         }
-        if let Some(cm) = cached_arr.get(*cursor) {
-            if cm.get("role").and_then(|v| v.as_str()) == Some(role) {
-                *cursor += 1;
-                return Some(cm.clone());
+        if hint_trimmed.is_empty() {
+            if let Some(cm) = cached_arr.get(*cursor) {
+                if cm.get("role").and_then(|v| v.as_str()) == Some(role) {
+                    let cm_empty = cm.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
+                    if cm_empty || !tool_ids.is_empty() {
+                        *cursor += 1;
+                        return Some(cm.clone());
+                    }
+                }
             }
         }
         None
@@ -1310,7 +1339,16 @@ pub(crate) fn history_to_ui_json(
     let flush_assistant = |acc: &mut Option<serde_json::Value>, out: &mut Vec<serde_json::Value>, cursor: &mut usize| {
         if let Some(mut msg) = acc.take() {
             let content_hint = msg.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let cached_match = find_cached_match("assistant", &content_hint, cursor);
+            let tool_ids: Vec<String> = msg
+                .get("toolCalls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|tc| tc.get("toolCallId").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cached_match = find_cached_match("assistant", &content_hint, &tool_ids, cursor);
             if let Some(cm) = cached_match {
                 if let Some(id) = cm.get("id").and_then(|v| v.as_str()) {
                     msg["id"] = serde_json::Value::String(id.to_string());
@@ -1332,6 +1370,13 @@ pub(crate) fn history_to_ui_json(
                 if let Some(err) = cm.get("error").and_then(|v| v.as_str()) {
                     if !err.trim().is_empty() {
                         msg["error"] = serde_json::Value::String(err.to_string());
+                    }
+                }
+                for key in ["tokenUsage", "todos", "snapshotId", "modifiedFiles"] {
+                    if let Some(val) = cm.get(key) {
+                        if !val.is_null() {
+                            msg[key] = val.clone();
+                        }
                     }
                 }
                 let mut cached_tool_timing: std::collections::HashMap<String, (Option<i64>, Option<i64>, Option<i64>)> =
@@ -1415,7 +1460,7 @@ pub(crate) fn history_to_ui_json(
             flush_assistant(&mut active_assistant, &mut ui_msgs, &mut cached_cursor);
             let idx = ui_msgs.len();
             let u_text = m.content.as_text_lossy();
-            let cached_match = find_cached_match("user", &u_text, &mut cached_cursor);
+            let cached_match = find_cached_match("user", &u_text, &[], &mut cached_cursor);
             let id = cached_match
                 .as_ref()
                 .and_then(|cm| cm.get("id").and_then(|v| v.as_str()))
@@ -1589,9 +1634,18 @@ pub(crate) fn history_to_ui_json(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().is_empty())
                 .unwrap_or(true);
-            if has_paused_tool || empty_content {
+            let last_step_is_message = last
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.last())
+                .and_then(|s| s.get("kind"))
+                .and_then(|k| k.as_str())
+                == Some("message");
+            if empty_content || (has_paused_tool && !last_step_is_message) {
                 last["paused"] = serde_json::Value::Bool(true);
                 last["statusText"] = serde_json::Value::String("Paused".to_string());
+            } else {
+                last["paused"] = serde_json::Value::Bool(false);
             }
         }
     }
@@ -1649,7 +1703,15 @@ async fn get_chat_recovery_snapshot(
             .unwrap_or(0);
 
         if let Some((ckpt_json, ckpt_ts)) = full_ckpt {
-            if cached.is_none() || ckpt_ts_ms > cached_ts_ms {
+            let cached_user_count = cached
+                .as_ref()
+                .and_then(|(_, j, _)| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
+                .map(|arr| arr.iter().filter(|v| v.get("role").and_then(|r| r.as_str()) == Some("user")).count())
+                .unwrap_or(0);
+            let ckpt_user_count = serde_json::from_str::<Vec<llm::request_compat::ChatMessage>>(&ckpt_json)
+                .map(|arr| arr.iter().filter(|m| m.role == "user").count())
+                .unwrap_or(0);
+            if (cached.is_none() || ckpt_ts_ms > cached_ts_ms) && ckpt_user_count >= cached_user_count {
                 let cached_json_ref = cached.as_ref().map(|(_, j, _)| j.as_str());
                 let model_id = chat_meta.as_ref().map(|c| c.model_id.as_str()).filter(|s| !s.is_empty());
                 if let Some(recovered_json) =
@@ -2481,18 +2543,8 @@ async fn start_chat_stream(
                         .ok()
                         .flatten()
                         .and_then(|s| serde_json::from_str::<engine::goal_loop::GoalState>(&s).ok());
-                    if let Some(mut g) = existing {
-                        if g.status == engine::goal_loop::GoalStatus::Paused
-                            || g.status == engine::goal_loop::GoalStatus::Idle
-                        {
-                            g.status = engine::goal_loop::GoalStatus::Active;
-                            g.zero_tool_streak = 0;
-                            if let Ok(j) = serde_json::to_string(&g) {
-                                let _ = db_arc.save_goal_state(&chat_id_str, &j);
-                            }
-                            let _ = tx.send(g.to_stream_event()).await;
-                            Some(g)
-                        } else if g.status == engine::goal_loop::GoalStatus::Active {
+                    if let Some(g) = existing {
+                        if g.status == engine::goal_loop::GoalStatus::Active {
                             Some(g)
                         } else {
                             None
@@ -2524,6 +2576,9 @@ async fn start_chat_stream(
             };
 
             let mut first_turn = true;
+            let mut last_eval_reason = String::new();
+            let mut repeated_eval_streak: u32 = 0;
+            let mut todos_done_eval_streak: u32 = 0;
             loop {
                 let turn_res = engine::single_agent::SingleAgentRunner::run_turn(
                     &http_client,
@@ -2621,6 +2676,7 @@ async fn start_chat_stream(
                     &model_id,
                     &g.condition,
                     &history,
+                    contract_lock.as_ref(),
                 );
                 let verdict = tokio::select! {
                     _ = session.cancelled() => break Err("User canceled execution".to_string()),
@@ -2653,6 +2709,36 @@ async fn start_chat_stream(
                         break Ok(());
                     }
                     Ok(engine::goal_loop::EvaluatorVerdict::NotYetMet { reason }) => {
+                        let norm_reason = reason.trim().to_lowercase();
+                        if !norm_reason.is_empty() && norm_reason == last_eval_reason {
+                            repeated_eval_streak += 1;
+                        } else {
+                            last_eval_reason = norm_reason;
+                            repeated_eval_streak = 1;
+                        }
+                        let all_todos_done = contract_lock
+                            .as_ref()
+                            .map(|c| c.is_all_criteria_passed())
+                            .unwrap_or(false);
+                        if all_todos_done {
+                            todos_done_eval_streak += 1;
+                        } else {
+                            todos_done_eval_streak = 0;
+                        }
+                        if repeated_eval_streak >= 3 || todos_done_eval_streak >= 2 {
+                            g.status = engine::goal_loop::GoalStatus::Paused;
+                            g.last_reason = Some(reason.clone());
+                            if let Ok(j) = serde_json::to_string(g) {
+                                let _ = db_arc.save_goal_state(&chat_id_str, &j);
+                            }
+                            let _ = tx.send(g.to_stream_event()).await;
+                            let _ = tx
+                                .send(llm::StreamEvent::ContentDelta {
+                                    delta: format!("\n\n**Goal Paused (Verifier loop breaker):** {}", reason),
+                                })
+                                .await;
+                            break Ok(());
+                        }
                         g.turn += 1;
                         g.last_reason = Some(reason.clone());
                         if g.turn > g.max_turns {

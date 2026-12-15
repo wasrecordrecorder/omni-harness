@@ -3950,6 +3950,9 @@ async fn run_telegram_agent_turn(
         } else {
             agent_prompt.clone()
         };
+        let mut last_eval_reason = String::new();
+        let mut repeated_eval_streak: u32 = 0;
+        let mut todos_done_eval_streak: u32 = 0;
         loop {
             let turn_res = crate::engine::single_agent::SingleAgentRunner::run_turn(
                 &http_client,
@@ -4006,6 +4009,7 @@ async fn run_telegram_agent_turn(
                 &model.id,
                 &g.condition,
                 &history,
+                contract_lock.as_ref(),
             );
             let verdict = tokio::select! {
                 _ = session.cancelled() => break Err("User canceled execution".to_string()),
@@ -4031,6 +4035,30 @@ async fn run_telegram_agent_turn(
                     break Ok(());
                 }
                 Ok(crate::engine::goal_loop::EvaluatorVerdict::NotYetMet { reason }) => {
+                    let norm_reason = reason.trim().to_lowercase();
+                    if !norm_reason.is_empty() && norm_reason == last_eval_reason {
+                        repeated_eval_streak += 1;
+                    } else {
+                        last_eval_reason = norm_reason;
+                        repeated_eval_streak = 1;
+                    }
+                    let all_todos_done = contract_lock
+                        .as_ref()
+                        .map(|c| c.is_all_criteria_passed())
+                        .unwrap_or(false);
+                    if all_todos_done {
+                        todos_done_eval_streak += 1;
+                    } else {
+                        todos_done_eval_streak = 0;
+                    }
+                    if repeated_eval_streak >= 3 || todos_done_eval_streak >= 2 {
+                        let _ = tx
+                            .send(crate::llm::StreamEvent::ContentDelta {
+                                delta: format!("\n\n**Goal Paused (Verifier loop breaker):** {}", reason),
+                            })
+                            .await;
+                        break Ok(());
+                    }
                     g.turn += 1;
                     if g.turn > g.max_turns {
                         let _ = tx

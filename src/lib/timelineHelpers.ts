@@ -138,6 +138,49 @@ function countLines(str: string): number {
   return lines;
 }
 
+const IMAGE_FILE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico']);
+const NON_TEXT_FILE_EXTS = new Set([
+  'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'ico',
+  'mp3', 'wav', 'ogg', 'opus', 'm4a', 'flac', 'aac',
+  'mp4', 'webm', 'mov', 'mkv', 'avi', 'wmv',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+  'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz',
+  'exe', 'dll', 'pdb', 'so', 'dylib', 'lib', 'obj', 'o', 'a', 'sys',
+  'class', 'jar', 'apk', 'ipa', 'wasm', 'bin', 'dat',
+  'db', 'sqlite', 'sqlite3', 'ttf', 'otf', 'woff', 'woff2', 'eot', 'pyc', 'pyd'
+]);
+
+function getFileExtension(filePath?: string): string {
+  if (!filePath) return '';
+  const base = filePath.split(/[\\/]/).pop() || '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0) return '';
+  return base.slice(dotIdx + 1).toLowerCase();
+}
+
+export function isImageFilePath(filePath?: string): boolean {
+  return IMAGE_FILE_EXTS.has(getFileExtension(filePath));
+}
+
+export function isNonTextFilePath(filePath?: string): boolean {
+  return NON_TEXT_FILE_EXTS.has(getFileExtension(filePath));
+}
+
+export function isNonTextToolRecord(call: ToolExecutionRecord): boolean {
+  const filePath = String(call.args?.path || call.args?.Path || '');
+  if (isNonTextFilePath(filePath)) return true;
+  const raw = (call.output || '').trim();
+  if (raw.startsWith('{')) {
+    try {
+      const p = JSON.parse(raw);
+      if (typeof p?.path === 'string' && isNonTextFilePath(p.path)) return true;
+      if (typeof p?.kind === 'string' && p.kind !== 'text') return true;
+      if (typeof p?.dataUrl === 'string' && p.dataUrl.startsWith('data:')) return true;
+    } catch {}
+  }
+  return false;
+}
+
 export function extractEditTexts(record: ToolExecutionRecord): EditTextsMeta {
   const diffLen = record.diff?.changes ? record.diff.changes.length : -1;
   const editsLen = Array.isArray(record.args?.edits) ? record.args.edits.length : -1;
@@ -178,7 +221,7 @@ export function extractEditTexts(record: ToolExecutionRecord): EditTextsMeta {
         addedTexts.push(newT);
       }
     }
-  } else if (typeof record.args?.content === 'string' && record.toolName.toLowerCase().includes('write')) {
+  } else if (typeof record.args?.content === 'string' && (record.toolName || '').toLowerCase().includes('write')) {
     added += countLines(record.args.content);
     addedTexts.push(record.args.content);
   }
@@ -213,7 +256,7 @@ export function formatToolLabel(record: ToolExecutionRecord, isStreaming: boolea
 }
 
 function computeToolLabel(record: ToolExecutionRecord, isStreaming: boolean): ToolLabelInfo {
-  const n = record.toolName.toLowerCase();
+  const n = (record?.toolName || '').toLowerCase();
   if (n === 'tool_hub' && record.args?.action === 'load_skill') {
     return { verb: 'Skill', target: String(record.args?.name || 'skill') };
   }
@@ -246,6 +289,11 @@ function computeToolLabel(record: ToolExecutionRecord, isStreaming: boolean): To
       rangeSuffix = ` #L${startLine}-${endLine}`;
     }
     return { verb: 'Read', target: `${fileName || record.actionName}${rangeSuffix}` };
+  }
+  if (n === 'wait') {
+    const msg = String(record.args?.message || '').trim();
+    const secs = record.args?.seconds ? `${record.args.seconds}s` : '';
+    return { verb: 'Waiting', target: msg || secs };
   }
   if (record.args?.description && typeof record.args.description === 'string') {
     return { verb: '', target: record.args.description };
@@ -383,7 +431,7 @@ export function buildMiniDiffLines(call: ToolExecutionRecord): Array<{ type: 'ad
 }
 
 export function parseComputerUse(call: ToolExecutionRecord): ParsedComputerUseData | null {
-  if (!call.toolName.toLowerCase().includes('computer_use')) return null;
+  if (!(call?.toolName || '').toLowerCase().includes('computer_use')) return null;
   const raw = (call.output || '').trim();
   if (!raw.startsWith('{') && !raw.startsWith('[')) return null;
   try {

@@ -1,7 +1,5 @@
 <script lang="ts">
 import { tick } from 'svelte';
-import { fly } from 'svelte/transition';
-import { cubicOut } from 'svelte/easing';
 import { Spring } from 'svelte/motion';
 import Icon from './Icon.svelte';
 import { chatStore } from '../lib/stores/chat.svelte';
@@ -268,32 +266,27 @@ $effect(() => {
     role="presentation"
     class="flex-1 min-h-0 overflow-y-auto pl-9 pr-6 pt-2 pb-4"
   >
-    {#key chatStore.activeChatId}
-      {#if !isEmpty}
-        <div
-          in:fly|local={{ y: 8, duration: 160, easing: cubicOut }}
-          class="max-w-[720px] mx-auto space-y-2"
-        >
-          {#each chatStore.messages as message, idx (`${message.id}:${idx}`)}
-            <div
-              class="chat-message-item"
-              data-user-turn-id={message.role === 'user' ? message.id : undefined}
-              data-assistant-turn-id={message.role === 'assistant' ? message.id : undefined}
-            >
-            <MessageItem
-              {message}
-              animateEntrance={!initialMsgIdsByChat.has(message.id)}
-              isLatestAssistant={message.id === lastAssistantMsgId}
-              isLastUserUnanswered={idx === chatStore.messages.length - 1 && message.role === 'user' && !chatStore.isStreaming}
-              onEditUser={(id: string, newText: string, rollback: boolean) => chatStore.editUserMessage(id, newText, rollback)}
-              onRegenerate={(id: string) => chatStore.regenerateAssistantMessage(id)}
-              onContinue={(id: string) => chatStore.continueAssistantMessage(id)}
-            />
-            </div>
-          {/each}
-        </div>
-      {/if}
-    {/key}
+    {#if !isEmpty}
+      <div class="max-w-[720px] mx-auto space-y-2">
+        {#each chatStore.messages as message, idx (`${chatStore.activeChatId ?? ''}:${message.id}:${idx}`)}
+          <div
+            class="chat-message-item"
+            data-user-turn-id={message.role === 'user' ? message.id : undefined}
+            data-assistant-turn-id={message.role === 'assistant' ? message.id : undefined}
+          >
+          <MessageItem
+            {message}
+            animateEntrance={!initialMsgIdsByChat.has(message.id)}
+            isLatestAssistant={message.id === lastAssistantMsgId}
+            isLastUserUnanswered={idx === chatStore.messages.length - 1 && message.role === 'user' && !chatStore.isStreaming}
+            onEditUser={(id: string, newText: string, rollback: boolean) => chatStore.editUserMessage(id, newText, rollback)}
+            onRegenerate={(id: string) => chatStore.regenerateAssistantMessage(id)}
+            onContinue={(id: string) => chatStore.continueAssistantMessage(id)}
+          />
+          </div>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   <div class="shrink-0 px-6 pb-5 pt-2 relative">

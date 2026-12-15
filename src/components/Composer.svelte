@@ -579,6 +579,24 @@ let voiceTimerStr = $state<string>('00:00');
 let voiceCaptureInstance = $state<VoiceCapture | null>(null);
 let voiceRafId: number | null = null;
 let voiceTimerInterval: number | null = null;
+let transcribingModeByChat = $state<Record<string, 'transcribe' | 'send' | undefined>>({});
+
+function getTranscribingKey(chatId: string | null | undefined): string {
+  return chatId || '__new__';
+}
+
+let activeTranscribingMode = $derived(
+  transcribingModeByChat[getTranscribingKey(chatStore.activeChatId)] ?? null
+);
+let isTranscribingActive = $derived(activeTranscribingMode !== null);
+let transcribingStatusLabel = $derived.by(() => {
+  if (activeTranscribingMode === 'send') {
+    return chatStore.isStreaming
+      ? themeStore.t('transcribing_queue_label', 'Transcribing to queue')
+      : themeStore.t('transcribing_send_label', 'Transcribing to send');
+  }
+  return themeStore.t('transcribing_label', 'Transcribing audio');
+});
 
 const SLASH_COMMANDS = [
   { cmd: '/goal', desc: 'Autonomous completion loop with blind evaluator (/goal <cond>, status, clear)' },
@@ -873,10 +891,10 @@ let voiceAttempt = 0;
 let startingVoice = false;
 
 async function startVoice() {
-  if (startingVoice || isVoiceActive) return;
+  showPlusMenu = false;
+  if (startingVoice || isVoiceActive || isTranscribingActive) return;
   startingVoice = true;
   const attempt = ++voiceAttempt;
-  showPlusMenu = false;
   try {
     const vc = new VoiceCapture();
     await vc.start();
@@ -922,32 +940,67 @@ function cancelVoice() {
   voiceBands = new Array(28).fill(0.1);
 }
 
-async function activeModelNativeAudio(): Promise<boolean> {
+async function activeModelNativeAudio(targetChatId?: string | null): Promise<boolean> {
   try {
-    return await invoke<boolean>('model_native_audio', { modelId: displayActiveModel });
+    let modelId = displayActiveModel;
+    if (targetChatId) {
+      const sess = chatStore.sessions.find((s) => s.id === targetChatId);
+      if (sess?.modelId) {
+        const prov = sess.providerId ? settingsStore.data.providers[sess.providerId] : currentProvider;
+        modelId = getDisplayModelId(prov, resolveValidModelForProvider(prov, sess.modelId));
+      }
+    }
+    return await invoke<boolean>('model_native_audio', { modelId });
   } catch {
     return false;
   }
 }
 
 async function stopAndTranscribe() {
-  if (!voiceCaptureInstance) return;
+  const vc = voiceCaptureInstance;
+  if (!vc) return;
+  voiceCaptureInstance = null;
+  const targetChatId = chatStore.activeChatId;
+  const tKey = getTranscribingKey(targetChatId);
   try {
-    const result = await voiceCaptureInstance.stop();
+    const result = await vc.stop();
     cancelVoice();
+    transcribingModeByChat = { ...transcribingModeByChat, [tKey]: 'transcribe' };
     try {
       const transcribed = await invoke<string>('transcribe_audio', {
         audioBase64: result.base64,
         model: settingsStore.data.whisperModel,
         language: settingsStore.data.whisperLanguage || 'ru'
       });
-      if (transcribed && transcribed.trim()) {
-        inputText = (inputText ? `${inputText} ` : '') + transcribed.trim();
-        setTimeout(adjustHeight, 0);
+      const clean = transcribed?.trim();
+      if (clean) {
+        if (chatStore.activeChatId === targetChatId) {
+          inputText = (inputText ? `${inputText} ` : '') + clean;
+          setTimeout(() => {
+            adjustHeight();
+            textareaEl?.focus();
+          }, 0);
+        } else {
+          const prevDraft = chatStore.getDraftText(targetChatId);
+          chatStore.setDraftText(targetChatId, (prevDraft ? `${prevDraft} ` : '') + clean);
+        }
       }
     } catch {
-      inputText = (inputText ? `${inputText} ` : '') + '[Transcribed audio]';
-      setTimeout(adjustHeight, 0);
+      const fallback = '[Transcribed audio]';
+      if (chatStore.activeChatId === targetChatId) {
+        inputText = (inputText ? `${inputText} ` : '') + fallback;
+        setTimeout(() => {
+          adjustHeight();
+          textareaEl?.focus();
+        }, 0);
+      } else {
+        const prevDraft = chatStore.getDraftText(targetChatId);
+        chatStore.setDraftText(targetChatId, (prevDraft ? `${prevDraft} ` : '') + fallback);
+      }
+    } finally {
+      const next = { ...transcribingModeByChat };
+      delete next[tKey];
+      transcribingModeByChat = next;
     }
   } catch {
     cancelVoice();
@@ -955,10 +1008,15 @@ async function stopAndTranscribe() {
 }
 
 async function stopAndSendVoice() {
-  if (!voiceCaptureInstance) return;
+  const vc = voiceCaptureInstance;
+  if (!vc) return;
+  voiceCaptureInstance = null;
+  const targetChatId = chatStore.activeChatId;
+  const tKey = getTranscribingKey(targetChatId);
   try {
-    const result = await voiceCaptureInstance.stop();
+    const result = await vc.stop();
     cancelVoice();
+    transcribingModeByChat = { ...transcribingModeByChat, [tKey]: 'send' };
     let textToSend = '';
     try {
       const transcribed = await invoke<string>('transcribe_audio', {
@@ -971,11 +1029,15 @@ async function stopAndSendVoice() {
       }
     } catch (e) {
       console.warn('Voice transcription error:', e);
+    } finally {
+      const next = { ...transcribingModeByChat };
+      delete next[tKey];
+      transcribingModeByChat = next;
     }
 
-    if (await activeModelNativeAudio()) {
-      await chatStore.sendMessage(textToSend || '[Голосовая команда]', {
-        attachments: [
+    const finalText = textToSend || '[Голосовая команда]';
+    const voiceAttachments: ChatAttachment[] | undefined = (await activeModelNativeAudio(targetChatId))
+      ? [
           {
             id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             name: `voice_${Date.now()}.wav`,
@@ -984,10 +1046,16 @@ async function stopAndSendVoice() {
             previewUrl: `data:audio/wav;base64,${result.base64}`
           }
         ]
-      });
+      : undefined;
+
+    if (targetChatId && chatStore.isChatStreaming(targetChatId)) {
+      await chatStore.enqueueMessage(finalText, 'normal', voiceAttachments, targetChatId);
       return;
     }
-    await chatStore.sendMessage(textToSend || '[Голосовая команда]');
+    await chatStore.sendMessage(finalText, {
+      targetChatId: targetChatId ?? undefined,
+      attachments: voiceAttachments
+    });
   } catch {
     cancelVoice();
   }
@@ -1319,6 +1387,7 @@ async function stopAndSendVoice() {
             type="button"
             class="px-3 py-1.5 rounded-[4px] bg-[#EDEDEF] hover:bg-white text-xs text-[#111113] font-medium"
             onclick={stopAndSendVoice}
+            title={chatStore.isStreaming ? 'Transcribe & queue message' : 'Transcribe & send'}
             use:attachPressScale
           >
             Send
@@ -1373,6 +1442,19 @@ async function stopAndSendVoice() {
             class="pointer-events-none absolute inset-0 px-1 font-sans text-[13.5px] leading-relaxed whitespace-pre-wrap break-words overflow-hidden"
           ><span class="text-[#D8B4FE] bg-[#8B5CF6]/15 rounded-[3px]">{slashLeadMatch[1]}</span><span class="text-[#E5E5E8]">{slashLeadMatch[2]}</span></div>
         {/if}
+        {#if isTranscribingActive && !inputText}
+          <div
+            aria-live="polite"
+            data-omni-transcribing-indicator=""
+            class="pointer-events-none absolute inset-y-0 left-0 right-0 px-1 flex items-center gap-2 min-h-[24px] select-none"
+          >
+            <svg class="w-3.5 h-3.5 text-[#A3A3AA] animate-spin shrink-0" viewBox="0 0 24 24" fill="none">
+              <circle class="opacity-20" cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.2"></circle>
+              <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
+            </svg>
+            <span class="font-sans text-[13.5px] leading-relaxed font-medium shimmer-text">{transcribingStatusLabel}</span>
+          </div>
+        {/if}
         <textarea
           bind:this={textareaEl}
           bind:value={inputText}
@@ -1380,11 +1462,24 @@ async function stopAndSendVoice() {
           onkeydown={handleKeyDown}
           onpaste={handlePaste}
           onscroll={() => { if (mirrorEl && textareaEl) mirrorEl.scrollTop = textareaEl.scrollTop; }}
-          data-omni-composer-input="" placeholder={themeStore.t('ask_placeholder', 'Ask OmniHarness anything, @ to add context, / for commands or capabilities')}
+          data-omni-composer-input="" placeholder={isTranscribingActive ? '' : themeStore.t('ask_placeholder', 'Ask OmniHarness anything, @ to add context, / for commands or capabilities')}
           rows="1"
-          class="relative z-10 w-full px-1 bg-transparent font-sans text-[13.5px] {slashLeadMatch ? 'text-transparent caret-[#EDEDEF] selection:bg-white/20' : 'text-[#E5E5E8]'} placeholder-[#686870] outline-none focus:outline-none focus:ring-0 resize-none min-h-[24px] max-h-[180px] leading-relaxed"
+          class="relative z-10 w-full px-1 bg-transparent font-sans text-[13.5px] {slashLeadMatch ? 'text-transparent caret-[#EDEDEF] selection:bg-white/20' : isTranscribingActive && !inputText ? 'text-[#E5E5E8] caret-transparent' : 'text-[#E5E5E8]'} placeholder-[#686870] outline-none focus:outline-none focus:ring-0 resize-none min-h-[24px] max-h-[180px] leading-relaxed"
         ></textarea>
       </div>
+      {#if isTranscribingActive && inputText}
+        <div
+          aria-live="polite"
+          data-omni-transcribing-indicator=""
+          class="mt-1 px-1 flex items-center gap-2 select-none"
+        >
+          <svg class="w-3 h-3 text-[#A3A3AA] animate-spin shrink-0" viewBox="0 0 24 24" fill="none">
+            <circle class="opacity-20" cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.2"></circle>
+            <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
+          </svg>
+          <span class="font-sans text-[12px] font-medium shimmer-text">{transcribingStatusLabel}</span>
+        </div>
+      {/if}
 
       <div class="flex items-center justify-between pt-1.5 select-none gap-2">
         <div class="relative">
@@ -1434,7 +1529,8 @@ async function stopAndSendVoice() {
               </button>
               <button
                 type="button"
-                class="w-full px-2.5 py-1.5 rounded-[4px] text-left text-[#C4C4CA] hover:bg-white/[0.06] hover:text-white flex items-center justify-between"
+                disabled={isTranscribingActive}
+                class="w-full px-2.5 py-1.5 rounded-[4px] text-left flex items-center justify-between {isTranscribingActive ? 'text-[#66666D] cursor-not-allowed' : 'text-[#C4C4CA] hover:bg-white/[0.06] hover:text-white'}"
                 onclick={startVoice}
               >
                 <span>Voice input</span>
@@ -1743,9 +1839,10 @@ async function stopAndSendVoice() {
           {#if hasWhisperModel}
             <button
               type="button"
-              class="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#8E8E95] hover:text-[#EDEDEF] hover:bg-white/[0.06] transition-colors"
+              disabled={isTranscribingActive}
+              class="w-7 h-7 rounded-[4px] flex items-center justify-center transition-colors {isTranscribingActive ? 'text-[#55555C] cursor-not-allowed' : 'text-[#8E8E95] hover:text-[#EDEDEF] hover:bg-white/[0.06]'}"
               onclick={startVoice}
-              title="Voice input (Whisper)"
+              title={isTranscribingActive ? 'Transcribing audio...' : 'Voice input (Whisper)'}
               use:attachPressScale
             >
               <Icon name="mic" class="w-3.5 h-3.5" strokeWidth={1.7} />
