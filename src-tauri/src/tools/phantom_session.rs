@@ -61,6 +61,7 @@ pub struct CachedUiaElement {
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatPhantomTarget {
+    staged_windows: std::collections::HashSet<usize>,
     pub bound_hwnd: Option<usize>,
     pub virtual_x: Option<i32>,
     pub virtual_y: Option<i32>,
@@ -323,6 +324,35 @@ pub fn restore_staged_window(hwnd: usize) -> Result<WindowInfo, String> {
         .ok_or_else(|| "Failed to query restored window.".to_string())
 }
 
+pub struct RestoreChatWindows<'a>(pub &'a str);
+
+impl Drop for RestoreChatWindows<'_> {
+    fn drop(&mut self) {
+        let Ok(mut g) = state_lock() else { return };
+        let Some(chat) = g.chats.get_mut(self.0) else { return };
+        let targets = std::mem::take(&mut chat.staged_windows);
+        if targets.is_empty() {
+            return;
+        }
+        for hwnd in targets {
+            if g.chats.values().any(|other| other.staged_windows.contains(&hwnd)) {
+                continue;
+            }
+            let Some(rec) = g.staged.get(&hwnd) else { continue };
+            if rec.spawned_by_omni {
+                continue;
+            }
+            if desktop_uia::query_window_info(hwnd).is_some_and(|w| w.pid == rec.pid)
+                && desktop_uia::restore_window_placement(hwnd, &rec.original_rect, rec.original_ex_style).is_err()
+            {
+                continue;
+            }
+            g.staged.remove(&hwnd);
+        }
+        persist_staged(&g.staged);
+    }
+}
+
 pub fn restore_all_staged_windows(only_user_windows: bool) -> usize {
     let records: Vec<StagedWindowRecord> = {
         let Ok(mut g) = state_lock() else {
@@ -390,6 +420,9 @@ pub fn bind_window_for_chat(
     {
         let mut g = state_lock()?;
         let entry = g.chats.entry(key).or_default();
+        if stage_offscreen {
+            entry.staged_windows.insert(root);
+        }
         entry.bound_hwnd = Some(root);
         if let Some(port) = cdp_port {
             entry.cdp_port = Some(port);

@@ -1273,7 +1273,7 @@ pub fn edit_file_cascade(
     guard.verify_before_write(&target)?;
 
     let before_bytes = fs::read(&target).map_err(|e| e.to_string())?;
-    let before_str = String::from_utf8_lossy(&before_bytes).to_string();
+    let before_str = String::from_utf8(before_bytes.clone()).map_err(|_| "File is not valid UTF-8")?;
     let mut current = before_str.clone();
     let mut applied = 0usize;
 
@@ -1302,20 +1302,8 @@ pub fn edit_file_cascade(
     let before_hash = crate::tools::safety::FileReadGuard::hash_bytes(&before_bytes);
     let after_bytes = current.as_bytes();
     let after_hash = crate::tools::safety::FileReadGuard::hash_bytes(after_bytes);
-    let truncated_or_unsaved = (after_bytes.len() as u64) > crate::tools::blob_store::MAX_BLOB_BYTES;
-
-    atomic_write_bytes_within(&target, after_bytes, allowed_roots)?;
-    guard.record_read(&target, after_bytes);
-
-    let snapshot_id = record_file_snapshot(
-        conn,
-        chat_id,
-        &target.to_string_lossy(),
-        true,
-        if truncated_or_unsaved { None } else { Some(before_bytes) },
-        if truncated_or_unsaved { None } else { Some(after_bytes.to_vec()) },
-        added,
-        removed,
+    let snapshot_id = commit_file_change(
+        conn, chat_id, &target, Some(before_bytes), after_bytes, added, removed, allowed_roots, guard,
     )?;
 
     let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -1333,9 +1321,43 @@ pub fn edit_file_cascade(
         "removedLines": removed,
         "beforeHash": before_hash,
         "afterHash": after_hash,
-        "truncatedOrUnsaved": truncated_or_unsaved,
+        "truncatedOrUnsaved": false,
         "syntaxWarning": syntax_warning,
     }))
+}
+
+// Persist the reversible pair before touching the destination. A failed write
+// must not be reported as an unapplied operation after the file was replaced.
+fn commit_file_change(
+    conn: Option<&Connection>, chat_id: Option<&str>, target: &Path,
+    before: Option<Vec<u8>>, after: &[u8], added: i64, removed: i64,
+    roots: &[PathBuf], guard: &crate::tools::safety::FileReadGuard,
+) -> Result<String, String> {
+    let db = conn.ok_or("Cannot save file snapshot without a database")?;
+    if before.as_ref().is_some_and(|b| b.len() as u64 > MAX_READ_TEXT_BYTES) {
+        return Err("Original file exceeds the reversible edit limit".into());
+    }
+    let existed = before.is_some();
+    let id = record_file_snapshot(
+        Some(db), chat_id, &target.to_string_lossy(), existed,
+        before, Some(after.to_vec()), added, removed,
+    )?;
+    let result = (|| {
+        if target.try_exists().map_err(|e| e.to_string())? != existed {
+            return Err("File existence changed during edit".into());
+        }
+        if existed {
+            guard.verify_before_write(target)?;
+        }
+        atomic_write_bytes_within(target, after, roots)
+    })();
+    if let Err(err) = result {
+        db.execute("DELETE FROM file_snapshots WHERE id = ?1", [&id])
+            .map_err(|e| format!("{err}. Snapshot cleanup failed: {e}"))?;
+        return Err(err);
+    }
+    guard.record_read(target, after);
+    Ok(id)
 }
 
 pub fn apply_unified_diff_safe(
@@ -1364,6 +1386,7 @@ pub fn apply_unified_diff_safe(
     let mut new_lines: Vec<String> = old_lines.iter().map(|l| (*l).to_string()).collect();
     let mut line_offset: isize = 0;
 
+    let mut trailing_newline = norm_before.ends_with('\n');
     let patch_norm = patch_text.replace("\r\n", "\n");
     let patch_lines: Vec<&str> = patch_norm.lines().collect();
     let mut idx = 0usize;
@@ -1382,9 +1405,12 @@ pub fn apply_unified_diff_safe(
                 .and_then(|n| n.parse::<usize>().ok())
                 .ok_or_else(|| format!("Invalid hunk header: {}", line))?;
 
-            let hint_cursor = (old_start.saturating_sub(1) as isize + line_offset).max(0) as usize;
+            let insertion = parts[1].ends_with(",0");
+            let base = if insertion { old_start } else { old_start.saturating_sub(1) };
+            let hint_cursor = base.saturating_add_signed(line_offset);
             idx += 1;
             let mut hunk_ops: Vec<(char, String)> = Vec::new();
+            let mut no_newline = false;
             while idx < patch_lines.len() && !patch_lines[idx].starts_with("@@") {
                 let hline = patch_lines[idx];
                 if let Some(rest) = hline.strip_prefix(' ') {
@@ -1392,8 +1418,11 @@ pub fn apply_unified_diff_safe(
                 } else if let Some(rest) = hline.strip_prefix('-') {
                     hunk_ops.push(('-', rest.to_string()));
                 } else if let Some(rest) = hline.strip_prefix('+') {
+                    no_newline = false;
                     hunk_ops.push(('+', rest.to_string()));
-                } else if hline.starts_with("\\ No newline") || hline.is_empty() {
+                } else if hline.starts_with("\\ No newline") {
+                    no_newline = matches!(hunk_ops.last(), Some(('+' | ' ', _)));
+                } else if hline.is_empty() {
                 } else {
                     return Err(format!("Invalid patch line: {}", hline));
                 }
@@ -1452,6 +1481,9 @@ pub fn apply_unified_diff_safe(
                 })?
             };
 
+            if resolved_start + expected_old.len() == new_lines.len() {
+                trailing_newline = !no_newline;
+            }
             let mut cursor = resolved_start;
             for (op, text) in hunk_ops {
                 match op {
@@ -1475,7 +1507,7 @@ pub fn apply_unified_diff_safe(
 
     let sep = if is_crlf { "\r\n" } else { "\n" };
     let mut current = new_lines.join(sep);
-    if norm_before.ends_with('\n') && !current.ends_with(sep) {
+    if !new_lines.is_empty() && trailing_newline {
         current.push_str(sep);
     }
 
@@ -1490,20 +1522,8 @@ pub fn apply_unified_diff_safe(
 
     let after_bytes = current.as_bytes();
     let after_hash = crate::tools::safety::FileReadGuard::hash_bytes(after_bytes);
-    let truncated_or_unsaved = (after_bytes.len() as u64) > crate::tools::blob_store::MAX_BLOB_BYTES;
-
-    atomic_write_bytes_within(&target, after_bytes, allowed_roots)?;
-    guard.record_read(&target, after_bytes);
-
-    let snapshot_id = record_file_snapshot(
-        conn,
-        chat_id,
-        &target.to_string_lossy(),
-        true,
-        if truncated_or_unsaved { None } else { Some(before_bytes) },
-        if truncated_or_unsaved { None } else { Some(after_bytes.to_vec()) },
-        added,
-        removed,
+    let snapshot_id = commit_file_change(
+        conn, chat_id, &target, Some(before_bytes), after_bytes, added, removed, allowed_roots, guard,
     )?;
 
     Ok(serde_json::json!({
@@ -1513,7 +1533,7 @@ pub fn apply_unified_diff_safe(
         "removedLines": removed,
         "beforeHash": before_hash,
         "afterHash": after_hash,
-        "truncatedOrUnsaved": truncated_or_unsaved,
+        "truncatedOrUnsaved": false,
     }))
 }
 
@@ -1536,7 +1556,7 @@ pub fn write_file_atomic(
         guard.verify_before_write(&target)?;
     }
 
-    let before_blob = if existed_before { fs::read(&target).ok() } else { None };
+    let before_blob = if existed_before { Some(fs::read(&target).map_err(|e| e.to_string())?) } else { None };
     let old_text = before_blob
         .as_ref()
         .map(|b| String::from_utf8_lossy(b).to_string())
@@ -1544,20 +1564,8 @@ pub fn write_file_atomic(
     let (added_lines, removed_lines) = compute_line_diff(&old_text, new_content);
 
     let after_bytes = new_content.as_bytes();
-    let too_large = (after_bytes.len() as u64) > crate::tools::blob_store::MAX_BLOB_BYTES
-        || before_blob.as_ref().map(|b| (b.len() as u64) > crate::tools::blob_store::MAX_BLOB_BYTES).unwrap_or(false);
-    atomic_write_bytes_within(&target, after_bytes, allowed_roots)?;
-    guard.record_read(&target, after_bytes);
-
-    let snapshot_id = record_file_snapshot(
-        conn,
-        chat_id,
-        &target.to_string_lossy(),
-        existed_before,
-        if too_large { None } else { before_blob },
-        if too_large { None } else { Some(after_bytes.to_vec()) },
-        added_lines,
-        removed_lines,
+    let snapshot_id = commit_file_change(
+        conn, chat_id, &target, before_blob, after_bytes, added_lines, removed_lines, allowed_roots, guard,
     )?;
 
     Ok(FileMutationResult {

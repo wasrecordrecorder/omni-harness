@@ -532,6 +532,9 @@ async fn stream_openai_responses_inner(
                 }
             }
 
+            if finish_reason.is_none() {
+                return Err(LlmError::StreamError("Stream ended before the provider confirmed completion".into()));
+            }
             let mut remaining_indices: Vec<usize> = tool_calls_map.keys().cloned().collect();
             remaining_indices.sort_unstable();
             for idx in remaining_indices {

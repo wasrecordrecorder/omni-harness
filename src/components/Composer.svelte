@@ -442,7 +442,7 @@ onMount(() => {
   return () => {
     disposed = true;
     if (modelPopupSearchTimer) clearTimeout(modelPopupSearchTimer);
-    if (isVoiceActive) void cancelVoice();
+    cancelVoice();
     window.removeEventListener('omni-whisper-updated', onWhisperUpdated);
     if (unlisten) unlisten();
     if (unlistenOAuth) unlistenOAuth();
@@ -532,10 +532,17 @@ let contextTooltip = $derived.by(() => {
   return `${usedK}k / ${winK}k (${contextPercent}%)${cacheStr}`;
 });
 
-function editQueuedItem(id: string) {
+async function editQueuedItem(id: string): Promise<void> {
   const item = chatStore.pendingQueue.find((i) => i.id === id);
   if (!item) return;
-  chatStore.dequeueMessage(id);
+  const cid = chatStore.activeChatId;
+  if (!await chatStore.dequeueMessage(id)) return;
+  if (cid !== chatStore.activeChatId) {
+    chatStore.setDraftText(cid, item.text);
+    chatStore.setDraftAttachments(cid, item.attachments || []);
+    return;
+  }
+  attachments = item.attachments || [];
   inputText = item.text;
   setTimeout(() => {
     adjustHeight();
@@ -790,7 +797,10 @@ function resetTextareaHeight() {
   if (textareaEl) textareaEl.style.height = '24px';
 }
 
-function handleSubmit() {
+let savingQueue = $state(false);
+
+async function handleSubmit(): Promise<void> {
+  if (savingQueue) return;
   activePalette = null;
   paletteFilter = '';
   keycapSpring.target = { scale: 1, y: 0 };
@@ -825,12 +835,24 @@ function handleSubmit() {
     const qText = inputText.trim();
     const qAttachments = [...attachments];
     if (!qText && qAttachments.length === 0) return;
+    const cid = chatStore.activeChatId;
+    savingQueue = true;
+    try {
+      await chatStore.enqueueMessage(qText, 'normal', qAttachments);
+    } catch (err) {
+      const { message } = await import('@tauri-apps/plugin-dialog');
+      await message(String(err), { kind: 'error' });
+      return;
+    } finally {
+      savingQueue = false;
+    }
+    if (cid !== chatStore.activeChatId || inputText.trim() !== qText ||
+        attachments.length !== qAttachments.length || attachments.some((a, i) => a.id !== qAttachments[i].id)) return;
     inputText = '';
     attachments = [];
     resetTextareaHeight();
     chatStore.setDraftText(chatStore.activeChatId, '');
-    chatStore.setDraftText(null, '');
-    chatStore.enqueueMessage(qText, 'normal', qAttachments);
+    chatStore.setDraftAttachments(cid, []);
     return;
   }
   if (inputText.trim() || attachments.length > 0) {
@@ -847,11 +869,21 @@ function handleSubmit() {
   }
 }
 
+let voiceAttempt = 0;
+let startingVoice = false;
+
 async function startVoice() {
+  if (startingVoice || isVoiceActive) return;
+  startingVoice = true;
+  const attempt = ++voiceAttempt;
   showPlusMenu = false;
   try {
     const vc = new VoiceCapture();
     await vc.start();
+    if (attempt !== voiceAttempt) {
+      vc.cancel();
+      return;
+    }
     voiceCaptureInstance = vc;
     isVoiceActive = true;
 
@@ -872,10 +904,13 @@ async function startVoice() {
   } catch (err: any) {
     alert(`Microphone access error: ${err?.message || 'Access denied'}`);
     cancelVoice();
+  } finally {
+    startingVoice = false;
   }
 }
 
 function cancelVoice() {
+  voiceAttempt++;
   if (voiceRafId) cancelAnimationFrame(voiceRafId);
   if (voiceTimerInterval) clearInterval(voiceTimerInterval);
   if (voiceCaptureInstance) {
@@ -1152,7 +1187,7 @@ async function stopAndSendVoice() {
       {#each chatStore.pendingQueue as item (item.id)}
         <div class="h-8 px-3 rounded-[8px] bg-[#18181B]/95 border border-white/[0.07] flex items-center justify-between gap-2 text-xs">
           <div class="relative flex-1 min-w-0 overflow-hidden">
-            <div class="text-[12px] text-[#D4D4D8] whitespace-nowrap overflow-hidden">{item.text}</div>
+            <div class="text-[12px] text-[#D4D4D8] whitespace-nowrap overflow-hidden">{item.interrupted ? 'Interrupted · ' : ''}{item.text || item.attachments?.[0]?.name}</div>
             <div class="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[#18181B] to-transparent"></div>
           </div>
           <div class="flex items-center gap-0.5 shrink-0">
@@ -1568,6 +1603,8 @@ async function stopAndSendVoice() {
               {@const popupProv = settingsStore.data.providers[popupProviderId] || enabledProviders[0]}
               {@const popupTier = providerTierLabel(popupProv)}
               <div
+                role="dialog"
+                aria-label="Model settings"
                 onkeydown={handleModelPopupKeyDown}
                 tabindex="-1"
                 class="absolute bottom-full mb-2 right-0 w-72 bg-[#18181B] border border-white/[0.08] rounded-[6px] p-3 z-50 text-xs space-y-3 shadow-2xl outline-none"

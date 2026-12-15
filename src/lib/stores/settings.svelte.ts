@@ -574,7 +574,12 @@ class SettingsStore {
         return;
       }
     } catch (err) {
+      this.diskLoaded = false;
+      this.isLoading = false;
       console.error('Failed to load settings from disk:', err);
+      const { message } = await import('@tauri-apps/plugin-dialog');
+      await message('Cannot read settings. Disk saves are disabled until settings can be loaded.', { kind: 'error' });
+      return;
     }
 
     this.diskLoaded = true;
@@ -653,6 +658,9 @@ class SettingsStore {
       })
       .catch((err) => {
         console.error('Failed to save settings:', err);
+        void import('@tauri-apps/plugin-dialog').then(({ message }) =>
+          message('Failed to save settings to disk.', { kind: 'error' })
+        );
       });
     return this.saveChain;
   }

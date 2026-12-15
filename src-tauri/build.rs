@@ -1,25 +1,23 @@
 use std::path::PathBuf;
 
-fn find_webview2_dll(dir: &std::path::Path, depth: usize) -> Option<PathBuf> {
-    if depth == 0 {
-        return None;
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.eq_ignore_ascii_case("WebView2Loader.dll") {
-                    return Some(path);
-                }
-            }
-        } else if path.is_dir() {
-            if let Some(found) = find_webview2_dll(&path, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
+fn find_webview2_dll(profile: &std::path::Path) -> Option<PathBuf> {
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").ok()?.as_str() {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => return None,
+    };
+    std::fs::read_dir(profile.join("build"))
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("webview2-com-sys-")
+        })
+        .map(|e| e.path().join("out").join(arch).join("WebView2Loader.dll"))
+        .filter(|p| p.is_file())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
 fn main() {
@@ -32,7 +30,7 @@ fn main() {
         let dest = out_path.join("WebView2Loader.dll");
         let mut copied = false;
         if let Some(target_profile_dir) = out_path.ancestors().nth(3) {
-            if let Some(dll) = find_webview2_dll(target_profile_dir, 4) {
+            if let Some(dll) = find_webview2_dll(target_profile_dir) {
                 if std::fs::copy(&dll, &dest).is_ok() {
                     copied = true;
                 }
@@ -40,10 +38,17 @@ fn main() {
                 let _ = std::fs::copy(&dll, &profile_dest);
             }
         }
-        if !copied && !dest.exists() {
+        if !copied {
             let _ = std::fs::write(&dest, b"");
         }
     }
 
-    tauri_build::build()
+    tauri_build::build();
+    // tauri-build only passes its resource object to binary targets.
+    if std::env::var("TARGET").is_ok_and(|t| t.ends_with("windows-gnu")) {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            std::env::var("OUT_DIR").unwrap()
+        );
+    }
 }

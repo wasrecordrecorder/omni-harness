@@ -66,16 +66,9 @@ impl FileReadGuard {
                 path.display()
             ));
         };
-        let current_mtime = Self::file_mtime_nanos(path);
-        if current_mtime != prev.mtime_nanos {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let current_hash = Self::hash_bytes(&bytes);
-            if current_hash != prev.hash {
-                return Err(format!(
-                    "Stale File Guard: '{}' was modified on disk since last read_file. Re-read it before editing.",
-                    path.display()
-                ));
-            }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if Self::hash_bytes(&bytes) != prev.hash {
+            return Err(format!("File changed since read_file: {}. Re-read before editing.", path.display()));
         }
         Ok(())
     }
@@ -99,14 +92,7 @@ impl FileReadGuard {
                     let current_hash = Self::hash_bytes(&bytes);
                     if current_hash != prev.hash {
                         changed.push(prev.path.to_string_lossy().to_string());
-                        guard.insert(
-                            k,
-                            FileReadStamp {
-                                path: prev.path,
-                                mtime_nanos: current_mtime,
-                                hash: current_hash,
-                            },
-                        );
+                        guard.remove(&k);
                     } else {
                         guard.insert(
                             k,

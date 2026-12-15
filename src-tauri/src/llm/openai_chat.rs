@@ -313,6 +313,7 @@ pub async fn stream_openai_chat(
             let mut line_buffer = String::new();
             let mut think_extractor = ThinkExtractor::new();
             let mut tool_calls_map: HashMap<usize, (String, String, String)> = HashMap::new();
+            let mut received_done = false;
             let mut finish_reason: Option<String> = None;
             let mut token_usage: Option<TokenUsage> = None;
 
@@ -350,6 +351,7 @@ pub async fn stream_openai_chat(
                     if let Some(stripped) = line.strip_prefix("data:") {
                         let data_str = stripped.trim();
                         if data_str == "[DONE]" {
+                            received_done = true;
                             break 'stream_loop;
                         }
 
@@ -496,6 +498,9 @@ pub async fn stream_openai_chat(
                 }
             }
 
+            if finish_reason.is_none() && !received_done {
+                return Err(LlmError::StreamError("Stream ended before the provider confirmed completion".into()));
+            }
             think_extractor.finish(&sender).await?;
 
             let mut sorted_indices: Vec<usize> = tool_calls_map.keys().cloned().collect();

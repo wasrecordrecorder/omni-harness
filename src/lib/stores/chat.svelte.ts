@@ -1,3 +1,4 @@
+import { ask, message } from '@tauri-apps/plugin-dialog';
 import { invoke, Channel } from '@tauri-apps/api/core';
 import type { ToolExecutionRecord } from '../toolMapper';
 import { formatToolExecution, isInternalArtifactTool } from '../toolMapper';
@@ -75,6 +76,7 @@ export interface ChatSession {
 }
 
 export interface PendingQueueItem {
+  interrupted?: boolean;
   id: string;
   text: string;
   createdAt: number;
@@ -181,6 +183,15 @@ class ChatStore {
   private pullInFlight = false;
   private pendingPullTargets = new Set<string>();
   private pendingPullAll = false;
+  private startingChats = $state<Record<string, boolean>>({});
+  private deletingChats = new Set<string>();
+  private telegramTurns = new Map<string, string>();
+  private historyRevision = new Map<string, number>();
+
+  private markHistoryChanged(id: string): void {
+    this.historyRevision.set(id, (this.historyRevision.get(id) || 0) + 1);
+  }
+  private queueReads = new Map<string, symbol>();
   private saveChainByChat: Record<string, Promise<void>> = {};
   private sideQuestionReqId = 0;
 
@@ -189,7 +200,7 @@ class ChatStore {
   });
 
   isStreaming = $derived.by(() => {
-    return Boolean(this.activeChatId && this.streamingChats[this.activeChatId]);
+    return Boolean(this.activeChatId && (this.streamingChats[this.activeChatId] || this.startingChats[this.activeChatId]));
   });
 
   pendingQueue = $derived.by(() => {
@@ -425,7 +436,9 @@ class ChatStore {
     delete this.activeSmoothMsgByChat[id];
     delete this.activeStreamMsgIdByChat[id];
     delete this.turnSnapshotByChat[id];
+    this.resolveByChat[id]?.();
     delete this.resolveByChat[id];
+    this.markHistoryChanged(id);
     delete this.todosByChat[id];
     delete this.contextTelemetryByChat[id];
     delete this.goalByChat[id];
@@ -433,6 +446,8 @@ class ChatStore {
     delete this.reasoningElapsedByChat[id];
     delete this.streamTokenCountByChat[id];
     delete this.streamingChats[id];
+    this.telegramTurns.delete(id);
+    this.queueReads.delete(id);
     delete this.pendingQueueByChat[id];
     delete this.draftTextByChat[id];
     delete this.draftAttachmentsByChat[id];
@@ -458,19 +473,7 @@ class ChatStore {
     }
     for (const cid of chatIds) {
       this.flushSmoothBuffers(cid);
-      this.saveLocalOnly(cid);
-      const sess = this.sessions.find((s) => s.id === cid);
-      if (sess && !sess.isDraft && !sess.isThemeStudio && this.messagesByChat[cid]) {
-        const snapshotMsgs = this.buildRichSyncPayload(this.messagesByChat[cid]);
-        invoke('sync_chat_context', {
-          chatId: cid,
-          title: sess.title || cid,
-          messagesJson: JSON.stringify(snapshotMsgs),
-          projectPath: sess.projectPath || null,
-          modelId: sess.modelId || settingsStore.data.activeModel || null,
-          isPinned: Boolean(sess.pinned)
-        }).catch(() => {});
-      }
+      void this.saveSessions(cid, true, Boolean(this.streamingChats[cid]));
     }
   }
 
@@ -731,7 +734,8 @@ class ChatStore {
       }
     } catch {
       if (this.diffReview?.messageId === messageId) {
-        this.diffReview = { messageId, title, focusPath, files: [], loading: false };
+        this.diffReview = null;
+        await message('Cannot load the requested file snapshots.', { kind: 'error' });
       }
     }
   }
@@ -929,10 +933,11 @@ class ChatStore {
         if (this.disposed) { u3(); return; }
         this.unlisteners.push(u3);
 
-        const u4 = await listen<{ chatId?: string; items?: PendingQueueItem[] }>('prompt-queue-updated', (ev) => {
+        const u4 = await listen<{ chatId?: string; readyId?: string }>('prompt-queue-updated', (ev) => {
           const p = ev.payload;
           if (!p?.chatId) return;
-          this.applyBackendQueue(p.chatId, p.items || []);
+          void this.refreshQueue(p.chatId);
+          if (p.readyId) void this.processNextInQueue(p.chatId, undefined, p.readyId);
         });
         if (this.disposed) { u4(); return; }
         this.unlisteners.push(u4);
@@ -951,22 +956,28 @@ class ChatStore {
       if (sess.isDraft || sess.isThemeStudio || this.streamingChats[sess.id]) continue;
       const rawMsgs = this.messagesByChat[sess.id] || [];
       if (rawMsgs.length === 0) continue;
-      const msgs = this.buildRichSyncPayload(rawMsgs);
-      invoke('sync_chat_context', {
-        chatId: sess.id,
-        title: sess.title || sess.id,
-        messagesJson: JSON.stringify(msgs),
-        projectPath: sess.projectPath || null,
-        modelId: sess.modelId || settingsStore.data.activeModel || null,
-        isPinned: Boolean(sess.pinned)
-      }).catch(() => {});
+      void this.saveSessions(sess.id);
     }
   }
 
   private handleTelegramStreamEvent(payload: any): void {
     const chatId = payload?.chatId;
     const evtType = payload?.type;
-    if (!chatId || !evtType) return;
+    const turnId = payload?.turnId;
+    if (!chatId || !evtType || typeof turnId !== 'string' || this.deletingChats.has(chatId)) return;
+    if (evtType === 'start') {
+      if (this.activeStreamMsgIdByChat[chatId] || this.startingChats[chatId] ||
+          this.telegramTurns.get(chatId) === turnId) return;
+      this.telegramTurns.set(chatId, turnId);
+      this.markHistoryChanged(chatId);
+    } else if (this.telegramTurns.get(chatId) !== turnId) {
+      return;
+    }
+    if (evtType === 'done' || evtType === 'error' || evtType === 'stopped') {
+      this.telegramTurns.delete(chatId);
+      this.markHistoryChanged(chatId);
+      this.flushSmoothBuffers(chatId);
+    }
 
     let sess = this.sessions.find((s) => s.id === chatId);
     if (evtType === 'start') {
@@ -1001,7 +1012,7 @@ class ChatStore {
       const lastMsg = list[list.length - 1];
       if (userText && (!lastMsg || lastMsg.role !== 'user' || lastMsg.content !== userText)) {
         list.push({
-          id: `tg-u-${Date.now()}`,
+          id: turnId,
           chatId,
           role: 'user',
           content: userText,
@@ -1011,7 +1022,7 @@ class ChatStore {
       const tail = list[list.length - 1];
       if (!tail || tail.role !== 'assistant' || !tail.streaming) {
         list.push({
-          id: `tg-a-${Date.now()}`,
+          id: `tg-a-${turnId}`,
           chatId,
           role: 'assistant',
           content: '',
@@ -1226,6 +1237,9 @@ class ChatStore {
 
   private async pullBackendChatsInner(targetChatId?: string): Promise<void> {
     try {
+      const revisions = new Map(this.historyRevision);
+      const stale = (id: string): boolean =>
+        this.deletingChats.has(id) || this.startingChats[id] || revisions.get(id) !== this.historyRevision.get(id);
       const backendChats = await invoke<
         Array<{
           id: string;
@@ -1242,9 +1256,9 @@ class ChatStore {
       const backendIds = new Set(backendChats.map((c) => c.id));
       let sessionsChanged = false;
 
-      if (targetChatId && !backendIds.has(targetChatId)) {
+      if (targetChatId && !stale(targetChatId) && !this.streamingChats[targetChatId] && !backendIds.has(targetChatId)) {
         const hadIdx = this.sessions.findIndex((s) => s.id === targetChatId);
-        if (hadIdx >= 0 && !this.sessions[hadIdx].isDraft) {
+        if (hadIdx >= 0 && !this.sessions[hadIdx].isDraft && !this.sessions[hadIdx].hasError) {
           this.sessions.splice(hadIdx, 1);
           delete this.messagesByChat[targetChatId];
           this.cleanupChatResources(targetChatId);
@@ -1255,6 +1269,7 @@ class ChatStore {
       let newChatPullBudget = 3;
       const newSessionsToAdd: ChatSession[] = [];
       for (const bc of backendChats) {
+        if (stale(bc.id)) continue;
         const existing = this.sessions.find((s) => s.id === bc.id);
         const bcUpdatedMs = Date.parse(bc.updatedAt) || Date.now();
         let isBrandNew = false;
@@ -1316,6 +1331,7 @@ class ChatStore {
 
         if (shouldPullMsgs) {
           if (isBrandNew && !targetChatId) newChatPullBudget--;
+          if (this.telegramTurns.has(bc.id)) continue;
           const localMsgs = this.messagesByChat[bc.id] || [];
           const lastLocal = localMsgs[localMsgs.length - 1];
           const isTgStreaming = Boolean(this.streamingChats[bc.id]) && Boolean(lastLocal?.id?.startsWith('tg-'));
@@ -1341,6 +1357,7 @@ class ChatStore {
               createdAt: string;
             }>
           >('list_messages', { chatId: bc.id });
+          if (stale(bc.id)) continue;
 
           if (Array.isArray(dbMsgs)) {
             const lastDb = dbMsgs[dbMsgs.length - 1];
@@ -1390,6 +1407,7 @@ class ChatStore {
               } catch {
               }
 
+              if (stale(bc.id) || this.streamingChats[bc.id]) continue;
               const dedupedDb: typeof dbMsgs = [];
               for (const m of dbMsgs) {
                 const tail = dedupedDb[dedupedDb.length - 1];
@@ -1398,9 +1416,10 @@ class ChatStore {
                 }
                 dedupedDb.push(m);
               }
+              const byId = new Map(localMsgs.map((m) => [m.id, m]));
               const usedPrevIds = new Set<string>();
               const converted: ChatMessage[] = richConverted || dedupedDb.map((m, idx) => {
-                let prev = localMsgs.find((lm) => lm.id === m.id && !usedPrevIds.has(lm.id));
+                let prev = usedPrevIds.has(m.id) ? undefined : byId.get(m.id);
                 if (!prev && localMsgs[idx]?.role === m.role && localMsgs[idx]?.content.trim() === m.content.trim() && !usedPrevIds.has(localMsgs[idx].id)) {
                   prev = localMsgs[idx];
                 }
@@ -1429,7 +1448,7 @@ class ChatStore {
                   streaming: false
                 };
               });
-              if (hasTrailingIncompleteLocal && lastLocal && !usedPrevIds.has(lastLocal.id)) {
+              if (!richConverted && hasTrailingIncompleteLocal && lastLocal && !usedPrevIds.has(lastLocal.id)) {
                 converted.push(lastLocal);
               }
               this.messagesByChat[bc.id] = converted;
@@ -1452,7 +1471,7 @@ class ChatStore {
       }
 
       if (newSessionsToAdd.length > 0) {
-        this.sessions.unshift(...newSessionsToAdd);
+        this.sessions.unshift(...newSessionsToAdd.filter((s) => !stale(s.id)));
       }
 
       if (sessionsChanged) {
@@ -1576,10 +1595,17 @@ class ChatStore {
     }
   }
 
-  private persistPendingQueues(): void {
-    const json = JSON.stringify($state.snapshot(this.pendingQueueByChat));
-    this.safeSetStorage('omni_pending_queues', json);
-    invoke('save_ui_pending_queues', { queuesJson: json }).catch(() => {});
+  private async refreshQueue(chatId: string): Promise<void> {
+    const token = Symbol();
+    this.queueReads.set(chatId, token);
+    try {
+      const items = await invoke<PendingQueueItem[]>('queue_list', { chatId });
+      if (this.queueReads.get(chatId) === token) this.applyBackendQueue(chatId, items);
+    } catch (err) {
+      if (this.queueReads.get(chatId) === token) await message(String(err), { kind: 'error' });
+    } finally {
+      if (this.queueReads.get(chatId) === token) this.queueReads.delete(chatId);
+    }
   }
 
   private getDraftKey(chatId: string | null): string {
@@ -1646,32 +1672,6 @@ class ChatStore {
           }
         }
       } catch {}
-      try {
-        const rawQueues = localStorage.getItem('omni_pending_queues');
-        if (rawQueues) {
-          const parsedQueues = JSON.parse(rawQueues);
-          if (parsedQueues && typeof parsedQueues === 'object') {
-            this.pendingQueueByChat = parsedQueues;
-          }
-        }
-      } catch {}
-      invoke<string | null>('load_ui_pending_queues')
-        .then((dbRaw) => {
-          if (!dbRaw) return;
-          const dbQueues = JSON.parse(dbRaw);
-          if (!dbQueues || typeof dbQueues !== 'object') return;
-          let merged = false;
-          for (const [k, arr] of Object.entries(dbQueues)) {
-            if (Array.isArray(arr) && arr.length > 0 && (!this.pendingQueueByChat[k] || this.pendingQueueByChat[k].length === 0)) {
-              this.pendingQueueByChat[k] = arr as PendingQueueItem[];
-              merged = true;
-            }
-          }
-          if (merged) {
-            this.safeSetStorage('omni_pending_queues', JSON.stringify($state.snapshot(this.pendingQueueByChat)));
-          }
-        })
-        .catch(() => {});
       const saved = localStorage.getItem('omni_chat_sessions');
       if (saved) {
         try {
@@ -1703,8 +1703,10 @@ class ChatStore {
     } catch {}
   }
 
-  public async saveSessions(targetChatId?: string, syncBackend = true, streamingOnly = false): Promise<void> {
+  public async saveSessions(targetChatId?: string, syncBackend = true, streamingOnly = false, strict = false): Promise<void> {
     const cid = targetChatId || this.activeChatId;
+    if (cid && this.deletingChats.has(cid)) return;
+    if (cid && syncBackend) this.markHistoryChanged(cid);
     this.saveLocalOnly(cid || undefined);
     if (syncBackend && cid) {
       const sess = this.sessions.find((s) => s.id === cid);
@@ -1719,11 +1721,13 @@ class ChatStore {
           streamingOnly
         };
         const prev = this.saveChainByChat[cid] || Promise.resolve();
-        const next = prev
-          .then(async () => { await invoke('sync_chat_context', payload); })
-          .catch(() => {});
-        this.saveChainByChat[cid] = next;
-        await next;
+        const next = prev.then(() => invoke<void>('sync_chat_context', payload));
+        const handled = next.catch((err: unknown) => {
+          sess.hasError = true;
+          console.error('Cannot save chat', err);
+        });
+        this.saveChainByChat[cid] = handled;
+        await (strict ? next : handled);
       }
     }
   }
@@ -1937,6 +1941,10 @@ class ChatStore {
   }
 
   public async createSession(title = '', projectPath?: string): Promise<string> {
+    return this.createLocalSession(title, projectPath);
+  }
+
+  private createLocalSession(title: string, projectPath?: string): string {
     const resolvedProject = projectPath !== undefined ? projectPath : workspaceStore.currentPath || undefined;
     const existingDraft = this.sessions.find(
       (s) => s.isDraft && (!this.messagesByChat[s.id] || this.messagesByChat[s.id].length === 0)
@@ -2020,7 +2028,7 @@ class ChatStore {
     return this.normalizeLoadedMessages(chatId, hydrated).msgs;
   }
 
-  private async fetchRecoverySnapshot(chatId: string): Promise<{ msgs: ChatMessage[]; recovered: boolean } | null> {
+  private async fetchRecoverySnapshot(chatId: string): Promise<{ msgs: ChatMessage[]; recovered: boolean; updatedAt: number } | null> {
     try {
       const snap = await invoke<{
         title: string;
@@ -2033,6 +2041,7 @@ class ChatStore {
         if (Array.isArray(parsed) && parsed.length > 0) {
           return {
             msgs: this.hydrateSnapshotMessages(chatId, parsed),
+            updatedAt: Date.parse(snap.updatedAt) || 0,
             recovered: Boolean(snap.recoveredFromCheckpoint)
           };
         }
@@ -2042,6 +2051,10 @@ class ChatStore {
   }
 
   public async selectSession(id: string): Promise<void> {
+    void this.refreshQueue(id);
+    const revision = this.historyRevision.get(id);
+    const stale = (): boolean => this.historyRevision.get(id) !== revision ||
+      this.deletingChats.has(id) || this.streamingChats[id] || this.startingChats[id];
     if (this.activeChatId && this.activeChatId !== id) {
       const prevIdx = this.sessions.findIndex((s) => s.id === this.activeChatId);
       if (prevIdx >= 0) {
@@ -2088,11 +2101,12 @@ class ChatStore {
             if (!session?.isDraft && !session?.isThemeStudio) {
               this.fetchRecoverySnapshot(id)
                 .then((snap) => {
-                  if (!snap || this.streamingChats[id]) return;
+                  if (!snap || stale() || snap.updatedAt < (session?.updatedAt || 0)) return;
                   const cur = this.messagesByChat[id] || [];
                   if (snap.recovered || this.scoreMessageList(snap.msgs) > this.scoreMessageList(cur) + 20) {
+                    const byId = new Map(cur.map((m) => [m.id, m]));
                     const merged = snap.msgs.map((sm, idx) => {
-                      const prev = cur.find((cm) => cm.id === sm.id) || (cur[idx]?.role === sm.role ? cur[idx] : undefined);
+                      const prev = byId.get(sm.id) || (cur[idx]?.role === sm.role ? cur[idx] : undefined);
                       if (!prev) return sm;
                       return {
                         ...sm,
@@ -2119,6 +2133,7 @@ class ChatStore {
 
     if (!session?.isDraft && !session?.isThemeStudio) {
       const snap = await this.fetchRecoverySnapshot(id);
+      if (stale() || this.messagesByChat[id]) return;
       if (snap && snap.msgs.length > 0) {
         this.messagesByChat[id] = snap.msgs;
         this.saveChatMessagesToStorage(id, snap.msgs);
@@ -2137,19 +2152,26 @@ class ChatStore {
   }
 
   public async deleteSession(id: string): Promise<void> {
-    if (this.streamingChats[id]) {
-      await this.stopStreaming(id);
+    if (this.deletingChats.has(id) || this.startingChats[id]) return;
+    if (!await ask('Delete this conversation and its pending tasks? Workspace files will be kept.', { kind: 'warning' })) return;
+    if (this.deletingChats.has(id) || this.startingChats[id]) return;
+    this.deletingChats.add(id);
+    try {
+      if (this.streamingChats[id]) await this.stopStreaming(id);
+      await this.saveChainByChat[id];
+      await invoke('delete_chat', { id });
+      delete this.saveChainByChat[id];
+    } catch (err) {
+      await message(String(err), { kind: 'error' });
+      return;
+    } finally {
+      this.deletingChats.delete(id);
     }
     const idx = this.sessions.findIndex((s) => s.id === id);
     if (idx >= 0) this.sessions.splice(idx, 1);
     delete this.messagesByChat[id];
     this.cleanupChatResources(id);
-    this.persistPendingQueues();
     this.persistDraftsNow();
-
-    try {
-      await invoke('delete_chat', { id });
-    } catch {}
 
     if (this.activeChatId === id) {
       const next = this.sessions.find((s) => !s.archived && !s.isDraft);
@@ -2198,7 +2220,7 @@ class ChatStore {
     }
   }
 
-  private async runAssistantStream(chatId: string, prompt: string, forceExecute = false): Promise<void> {
+  private async runAssistantStream(chatId: string, prompt: string, forceExecute = false, queued = false): Promise<void> {
     const sess = this.sessions.find((s) => s.id === chatId) || (this.draftSession?.id === chatId ? this.draftSession : null);
     const rawProv = sess?.providerId ? settingsStore.data.providers[sess.providerId] : null;
     const prov = rawProv && rawProv.enabled !== false ? rawProv : settingsStore.currentProvider;
@@ -2224,6 +2246,7 @@ class ChatStore {
     if (!this.messagesByChat[chatId]) this.messagesByChat[chatId] = [];
     this.messagesByChat[chatId].push(assistantMessage);
     this.saveLocalOnly(chatId);
+    this.telegramTurns.delete(chatId);
     this.activeStreamMsgIdByChat[chatId] = assistantMsgId;
     this.streamingChats[chatId] = true;
     this.streamTokenCountByChat[chatId] = 0;
@@ -2278,19 +2301,20 @@ class ChatStore {
         this.finalizeRunningTools(list[idx], failed ? 'error' : 'success');
       }
       if (isCurrentStream) {
+        failed ||= Boolean(list[idx]?.error);
         if (!failed && this.activeChatId !== chatId) {
           const s = this.sessions.find((x) => x.id === chatId);
           if (s) s.hasUnreadCompletion = true;
         }
         await this.saveSessions(chatId);
-        await this.processNextInQueue(chatId);
+        if (!queued && !failed) await this.processNextInQueue(chatId);
       }
     }
   }
 
   public async sendMessage(
     text: string,
-    options: { reasoningLevel?: ReasoningLevel; files?: string[]; attachments?: ChatAttachment[]; targetChatId?: string; forceExecute?: boolean } = {}
+    options: { queued?: boolean; reasoningLevel?: ReasoningLevel; files?: string[]; attachments?: ChatAttachment[]; targetChatId?: string; forceExecute?: boolean } = {}
   ): Promise<void> {
     const hasAttachments = Boolean(options.attachments && options.attachments.length > 0);
     if (!text.trim() && !hasAttachments) {
@@ -2301,17 +2325,30 @@ class ChatStore {
     const prevActive = this.activeChatId;
     let chatId = options.targetChatId || this.activeChatId;
     if (!chatId) {
-      chatId = await this.createSession(titleSeed.slice(0, 36));
+      chatId = this.createLocalSession(titleSeed.slice(0, 36));
     }
-    if (prevActive) {
-      delete this.draftTextByChat[prevActive];
-      delete this.draftAttachmentsByChat[prevActive];
+    if (this.deletingChats.has(chatId) || !this.sessions.some((s) => s.id === chatId)) {
+      if (options.queued) throw new Error('Conversation unavailable');
+      return;
     }
-    delete this.draftTextByChat[chatId];
-    delete this.draftAttachmentsByChat[chatId];
-    delete this.draftTextByChat['__new__'];
-    delete this.draftAttachmentsByChat['__new__'];
-    this.persistDraftsNow();
+    if (this.streamingChats[chatId] || this.startingChats[chatId]) {
+      if (options.queued) throw new Error('Conversation busy');
+      try {
+        await this.enqueueMessage(text, 'normal', options.attachments, chatId);
+      } catch (err) {
+        this.setDraftText(chatId, text);
+        this.setDraftAttachments(chatId, options.attachments || []);
+        await message(String(err), { kind: 'error' });
+      }
+      return;
+    }
+    this.startingChats[chatId] = true;
+    if (!options.queued && !options.targetChatId) {
+      const key = prevActive ? this.getDraftKey(prevActive) : '__new__';
+      delete this.draftTextByChat[key];
+      delete this.draftAttachmentsByChat[key];
+      this.persistDraftsNow();
+    }
 
     const userMsgId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const userMessage: ChatMessage = {
@@ -2350,8 +2387,21 @@ class ChatStore {
       }
     }
 
-    await this.saveSessions(chatId).catch(() => {});
-    await this.runAssistantStream(chatId, text.trim(), Boolean(options.forceExecute));
+    try {
+      await this.saveSessions(chatId, true, false, true);
+    } catch (err) {
+      if (options.queued) {
+        const index = existingList.findIndex((m) => m.id === userMsgId);
+        if (index >= 0) existingList.splice(index, 1);
+        this.saveLocalOnly(chatId);
+        throw err;
+      }
+      await message(String(err), { kind: 'error' });
+      return;
+    } finally {
+      delete this.startingChats[chatId];
+    }
+    await this.runAssistantStream(chatId, text.trim(), Boolean(options.forceExecute), options.queued);
   }
 
   private async simulateOrExecuteAgentStream(
@@ -2380,7 +2430,7 @@ class ChatStore {
       const done = () => {
         if (!settled) {
           settled = true;
-          this.resolveByChat[chatId] = null;
+          if (this.resolveByChat[chatId] === done) this.resolveByChat[chatId] = null;
           resolve();
         }
       };
@@ -2388,6 +2438,7 @@ class ChatStore {
 
       const onEvent = new Channel<any>();
       onEvent.onmessage = (event) => {
+        if (settled || this.resolveByChat[chatId] !== done) return;
         if (this.canceledMsgIds.has(messageId)) {
           done();
           return;
@@ -2472,7 +2523,7 @@ class ChatStore {
       } catch (err) {
         if (!settled) {
           settled = true;
-          this.resolveByChat[chatId] = null;
+          if (this.resolveByChat[chatId] === done) this.resolveByChat[chatId] = null;
           reject(err);
         }
       }
@@ -2482,6 +2533,8 @@ class ChatStore {
   public async stopStreaming(targetChatId?: string, silentSupersede = false): Promise<void> {
     const cid = targetChatId || this.activeChatId;
     if (!cid) return;
+    if (this.startingChats[cid]) return;
+    this.telegramTurns.delete(cid);
     this.flushSmoothBuffers(cid);
     this.activeStreamMsgIdByChat[cid] = null;
     this.streamingChats[cid] = false;
@@ -2521,7 +2574,7 @@ class ChatStore {
 
   public async continueAssistantMessage(messageId?: string): Promise<void> {
     const chatId = this.activeChatId;
-    if (!chatId) return;
+    if (!chatId || this.startingChats[chatId] || this.deletingChats.has(chatId)) return;
     const list = this.messagesByChat[chatId] || [];
     if (list.length === 0) return;
 
@@ -2551,10 +2604,7 @@ class ChatStore {
     if (targetIdx === -1) return;
 
     const targetMsg = list[targetIdx];
-    if (this.streamingChats[chatId] && targetMsg.streaming) return;
-    if (this.streamingChats[chatId]) {
-      this.streamingChats[chatId] = false;
-    }
+    if (this.streamingChats[chatId] || this.startingChats[chatId]) return;
     let prevUserPrompt = '';
     for (let i = targetIdx - 1; i >= 0; i--) {
       if (list[i].role === 'user') {
@@ -2583,6 +2633,7 @@ class ChatStore {
     }
 
     this.canceledMsgIds.delete(targetMsg.id);
+    this.telegramTurns.delete(chatId);
     this.activeStreamMsgIdByChat[chatId] = targetMsg.id;
     this.streamingChats[chatId] = true;
     this.streamTokenCountByChat[chatId] = 0;
@@ -2637,14 +2688,14 @@ class ChatStore {
           sess.updatedAt = Date.now();
         }
         await this.saveSessions(chatId);
-        await this.processNextInQueue(chatId);
+        if (!failed && !targetMsg.error) await this.processNextInQueue(chatId);
       }
     }
   }
 
   public async regenerateAssistantMessage(messageId?: string): Promise<void> {
     const chatId = this.activeChatId;
-    if (!chatId || this.streamingChats[chatId]) return;
+    if (!chatId || this.streamingChats[chatId] || this.startingChats[chatId] || this.deletingChats.has(chatId)) return;
     const list = this.messagesByChat[chatId] || [];
     let targetIdx = -1;
     if (messageId) {
@@ -2674,19 +2725,55 @@ class ChatStore {
     if (currentSession) {
       currentSession.hasError = false;
     }
-    await this.runAssistantStream(chatId, prevUserPrompt);
+    await this.restartEditedTurn(chatId, prevUserPrompt);
+  }
+
+  private async restartEditedTurn(chatId: string, text: string): Promise<void> {
+    this.startingChats[chatId] = true;
+    try {
+      await this.saveSessions(chatId, true, false, true);
+    } catch (err) {
+      await message(String(err), { kind: 'error' });
+      return;
+    } finally {
+      delete this.startingChats[chatId];
+    }
+    await this.runAssistantStream(chatId, text);
   }
 
   public async editUserMessage(messageId: string, newText: string, rollbackFiles: boolean): Promise<void> {
     const chatId = this.activeChatId;
-    if (!chatId || this.streamingChats[chatId]) return;
+    if (!chatId || this.streamingChats[chatId] || this.startingChats[chatId] || this.deletingChats.has(chatId)) return;
     const list = this.messagesByChat[chatId] || [];
     const idx = list.findIndex((m) => m.id === messageId);
     if (idx === -1 || !newText.trim()) return;
 
     const targetMsg = list[idx];
-    if (rollbackFiles && targetMsg.snapshotId) {
-      await this.rollbackSnapshot(targetMsg.snapshotId);
+    if (rollbackFiles) {
+      const snapshots = new Set<string>();
+      this.startingChats[chatId] = true;
+      try {
+        if (targetMsg.snapshotId) snapshots.add(targetMsg.snapshotId);
+        for (const entry of list.slice(idx + 1)) {
+          for (const call of entry.toolCalls || []) {
+            if (call.status !== 'success' || !['edit_file', 'write_file', 'patch_file'].includes(call.toolName)) continue;
+            const output: unknown = JSON.parse(call.output || '{}');
+            if (!output || typeof output !== 'object' || !('snapshotId' in output) ||
+                typeof output.snapshotId !== 'string' || !output.snapshotId) {
+              throw new Error('Missing file snapshot. Review the changes before editing.');
+            }
+            snapshots.add(output.snapshotId);
+          }
+        }
+        if (snapshots.size) {
+          await invoke('rollback_file_snapshots', { chatId, snapshotIds: [...snapshots] });
+        }
+      } catch (err) {
+        await message('Rollback stopped. ' + String(err), { kind: 'error' });
+        return;
+      } finally {
+        delete this.startingChats[chatId];
+      }
     }
 
     targetMsg.content = newText.trim();
@@ -2697,7 +2784,7 @@ class ChatStore {
       currentSession.hasError = false;
       currentSession.preview = newText.trim().slice(0, 80);
     }
-    await this.runAssistantStream(chatId, newText.trim());
+    await this.restartEditedTurn(chatId, newText.trim());
   }
 
   private isTodoTerminal(t: TodoBoardItem): boolean {
@@ -2737,33 +2824,22 @@ class ChatStore {
   public async rollbackSnapshot(snapshotId: string): Promise<void> {
     try {
       await invoke('rollback_file_snapshot', { snapshotId });
-    } catch {}
+    } catch (err) {
+      await message(String(err), { kind: 'error' });
+    }
   }
 
   public async enqueueMessage(
     text: string,
     priority: 'normal' | 'intervention' = 'normal',
-    attachments?: ChatAttachment[]
+    attachments?: ChatAttachment[],
+    cid = this.activeChatId
   ): Promise<void> {
-    const cid = this.activeChatId;
-    const cleanText = text.trim();
-    const hasAtts = Boolean(attachments && attachments.length > 0);
-    if (!cid || (!cleanText && !hasAtts)) return;
-    const item: PendingQueueItem = {
-      id: `queue-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      text: cleanText,
-      createdAt: Date.now(),
-      priority,
-      source: 'app',
-      attachments: hasAtts ? attachments : undefined
-    };
-    const cur = this.pendingQueueByChat[cid] || [];
-    this.pendingQueueByChat[cid] = priority === 'intervention' ? [item, ...cur] : [...cur, item];
-    this.persistPendingQueues();
-    try {
-      const items = await invoke<PendingQueueItem[]>('queue_add', {
+    const hasAtts = Boolean(attachments?.length);
+    if (!cid || this.deletingChats.has(cid) || (!text.trim() && !hasAtts)) return;
+    await invoke('queue_add', {
         chatId: cid,
-        text: item.text,
+        text: text.trim(),
         attachments: hasAtts
           ? attachments!.map((a) => ({
               name: a.name,
@@ -2774,8 +2850,8 @@ class ChatStore {
           : null,
         priority
       });
-      this.applyBackendQueue(cid, items);
-    } catch {}
+    await this.refreshQueue(cid);
+    if (!this.streamingChats[cid] && !this.startingChats[cid]) await this.processNextInQueue(cid);
   }
 
   private normalizeQueueAttachments(raw: unknown): ChatAttachment[] | undefined {
@@ -2807,69 +2883,61 @@ class ChatStore {
       createdAt: it.createdAt ?? Date.now(),
       priority: (it.priority as 'normal' | 'intervention') || 'normal',
       source: it.source,
+      interrupted: it.interrupted,
       attachments: this.normalizeQueueAttachments(it.attachments)
     }));
-    this.persistPendingQueues();
   }
 
-  public async dequeueMessage(id: string): Promise<void> {
+  public async dequeueMessage(id: string): Promise<boolean> {
     const cid = this.activeChatId;
-    if (!cid) return;
-    this.pendingQueueByChat[cid] = (this.pendingQueueByChat[cid] || []).filter((item) => item.id !== id);
-    this.persistPendingQueues();
+    if (!cid) return false;
     try {
-      const items = await invoke<PendingQueueItem[]>('queue_remove', { chatId: cid, id });
-      this.applyBackendQueue(cid, items);
-    } catch {}
-  }
-
-  public updatePendingItem(id: string, text: string): void {
-    const cid = this.activeChatId;
-    if (!cid) return;
-    const item = (this.pendingQueueByChat[cid] || []).find((i) => i.id === id);
-    if (item && text.trim()) {
-      item.text = text.trim();
-      this.persistPendingQueues();
+      await invoke('queue_remove', { chatId: cid, id });
+      await this.refreshQueue(cid);
+      return true;
+    } catch (err) {
+      await message(String(err), { kind: 'error' });
+      return false;
     }
   }
 
   public async sendNow(id: string): Promise<void> {
     const cid = this.activeChatId;
     if (!cid) return;
-    const item = (this.pendingQueueByChat[cid] || []).find((i) => i.id === id);
-    if (!item) return;
-    await this.dequeueMessage(id);
-    if (this.streamingChats[cid]) await this.stopStreaming(cid, true);
-    await this.sendMessage(item.text, { targetChatId: cid });
+    const item = this.pendingQueueByChat[cid]?.find((i) => i.id === id);
+    if (!item || (item.interrupted && !await ask('This task may have already run. Run it again?'))) return;
+    await this.processNextInQueue(cid, id);
   }
 
-  public async processNextInQueue(targetChatId?: string): Promise<void> {
+  public async processNextInQueue(targetChatId?: string, id?: string, expectedId?: string): Promise<void> {
     const cid = targetChatId || this.activeChatId;
-    if (!cid || this.streamingChats[cid]) return;
-    let next: PendingQueueItem | null = null;
+    if (!cid || this.deletingChats.has(cid) || this.startingChats[cid] || (!id && this.streamingChats[cid])) return;
     try {
-      const taken = await invoke<PendingQueueItem | null>('queue_take_next', { chatId: cid });
-      if (taken) {
-        next = {
-          id: taken.id,
-          text: taken.text,
-          createdAt: taken.createdAt ?? Date.now(),
-          priority: (taken.priority as 'normal' | 'intervention') || 'normal',
-          source: taken.source,
-          attachments: this.normalizeQueueAttachments(taken.attachments)
-        };
-        const items = await invoke<PendingQueueItem[]>('queue_list', { chatId: cid });
-        this.applyBackendQueue(cid, items);
+      const item = await invoke<PendingQueueItem | null>(
+        id ? 'queue_take_specific' : 'queue_take_next', { chatId: cid, id, expectedId }
+      );
+      if (!item) {
+        if (id) await this.refreshQueue(cid);
+        return;
       }
-    } catch {}
-    if (!next) {
-      const q = this.pendingQueueByChat[cid] || [];
-      if (q.length === 0) return;
-      next = q[0];
-      this.pendingQueueByChat[cid] = q.slice(1);
-      this.persistPendingQueues();
+      let accepted = false;
+      try {
+        if (id && this.streamingChats[cid]) await this.stopStreaming(cid, true);
+        await this.sendMessage(item.text, {
+          targetChatId: cid, queued: true, attachments: this.normalizeQueueAttachments(item.attachments)
+        });
+        accepted = true;
+      } finally {
+        await invoke('queue_finish', { chatId: cid, id: item.id, accepted });
+        await this.refreshQueue(cid);
+      }
+      const last = this.messagesByChat[cid]?.at(-1);
+      if (last?.role === 'assistant' && !last.error && !this.canceledMsgIds.has(last.id)) {
+        await this.processNextInQueue(cid);
+      }
+    } catch (err) {
+      await message(String(err), { kind: 'error' });
     }
-    await this.sendMessage(next.text, { targetChatId: cid, attachments: next.attachments });
   }
 
   public handleStreamEvent(event: any, targetChatId?: string, targetMessageId?: string): void {
@@ -3145,7 +3213,6 @@ class ChatStore {
       currentAssistantMsg.paused = false;
       this.finalizeRunningTools(currentAssistantMsg, 'success');
       this.scheduleTodoAutoHideIfTerminal(cid);
-      void this.saveSessions(cid);
     } else if (event.type === 'error') {
       currentAssistantMsg.imageGenerating = false;
       this.flushSmoothBuffers(cid);
@@ -3171,7 +3238,6 @@ class ChatStore {
         s.hasError = !isCancel;
         s.isPaused = false;
       }
-      void this.saveSessions(cid);
     }
   }
 }

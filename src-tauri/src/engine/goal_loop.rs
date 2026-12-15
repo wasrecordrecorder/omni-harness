@@ -281,39 +281,27 @@ pub async fn evaluate_transcript(
     };
 
     let (tx, mut rx) = mpsc::channel(64);
-    let client = http_client.clone();
-    let prov = provider_name.to_string();
-    let base = base_url.to_string();
-    let proto = api_protocol.map(|s| s.to_string());
-    let kp = key_pool.clone();
-    let cr = caps_registry.clone();
-
-    let join = tokio::spawn(async move {
-        dispatch_stream_with_protocol(&client, &prov, &base, proto.as_deref(), &kp, &cr, req, tx).await
-    });
-
-    let mut collected = String::new();
-    let mut stream_err: Option<String> = None;
-    while let Some(evt) = rx.recv().await {
-        match evt {
-            StreamEvent::ContentDelta { delta } => collected.push_str(&delta),
-            StreamEvent::Error { error } => stream_err = Some(error),
-            _ => {}
-        }
-    }
-
-    match join.await {
-        Ok(Ok(())) => {
-            if let Some(e) = stream_err {
-                if collected.trim().is_empty() {
-                    return Err(e);
-                }
+    let request = dispatch_stream_with_protocol(
+        http_client, provider_name, base_url, api_protocol, key_pool, caps_registry, req, tx,
+    );
+    let collect = async {
+        let mut collected = String::new();
+        let mut stream_err = None;
+        while let Some(evt) = rx.recv().await {
+            match evt {
+                StreamEvent::ContentDelta { delta } => collected.push_str(&delta),
+                StreamEvent::Error { error } => stream_err = Some(error),
+                _ => {}
             }
-            Ok(parse_evaluator_verdict(&collected))
         }
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(e) => Err(e.to_string()),
+        (collected, stream_err)
+    };
+    let (result, (collected, error)) = tokio::join!(request, collect);
+    result.map_err(|e| e.to_string())?;
+    if let Some(error) = error {
+        return Err(error);
     }
+    Ok(parse_evaluator_verdict(&collected))
 }
 
 pub fn is_unrecoverable_goal_error(err: &str) -> bool {

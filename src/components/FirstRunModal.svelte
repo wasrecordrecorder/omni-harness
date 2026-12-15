@@ -66,10 +66,7 @@ async function finishSetup() {
   errorMsg = null;
   stage = 'launching';
   try {
-    let targetExe: string | null = null;
-    try {
-      targetExe = await invoke<string>('install_app_to_dir', { installDir: installDir.trim() });
-    } catch {}
+    const targetExe = await invoke<string>('install_app_to_dir', { installDir: installDir.trim() });
 
     const cleanInstall = installDir.trim().replace(/[\\/]+$/, '');
     await invoke('complete_first_run', {

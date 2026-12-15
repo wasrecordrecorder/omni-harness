@@ -871,7 +871,7 @@ mod tests {
     async fn btw_includes_tool_calls_outputs_and_live_running_tools() {
         let dir = std::env::temp_dir().join(format!("omni_btw_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = Database::new(&dir).unwrap();
+        let db = Database::new(&dir.join("test.sqlite")).unwrap();
         let stream_mgr = StreamManager::new();
         let caps_reg = CapabilityRegistry::new();
 
@@ -959,7 +959,7 @@ mod tests {
     async fn btw_reads_full_ctx_after_resume_checkpoint_deleted_and_merges_cached_steps() {
         let dir = std::env::temp_dir().join(format!("omni_btw_cache_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = Database::new(&dir).unwrap();
+        let db = Database::new(&dir.join("test.sqlite")).unwrap();
         let stream_mgr = StreamManager::new();
         let caps_reg = CapabilityRegistry::new();
 

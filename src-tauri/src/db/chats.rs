@@ -112,7 +112,7 @@ impl Database {
         Ok(())
     }
 
-    fn ensure_project_row(conn: &rusqlite::Connection, project_id: Option<&str>) {
+    fn ensure_project_row(conn: &rusqlite::Connection, project_id: Option<&str>) -> Result<(), AppError> {
         if let Some(pid) = project_id.map(|s| s.trim()).filter(|s| !s.is_empty()) {
             let exists: bool = conn
                 .query_row("SELECT 1 FROM projects WHERE id = ?1", [pid], |_| Ok(true))
@@ -125,17 +125,18 @@ impl Database {
                     .filter(|n| !n.is_empty())
                     .unwrap_or(pid);
                 let now = chrono::Utc::now().to_rfc3339();
-                let _ = conn.execute(
+                conn.execute(
                     "INSERT OR IGNORE INTO projects (id, name, root_path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     rusqlite::params![pid, name, pid, now, now],
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     pub fn create_chat(&self, chat: &Chat) -> Result<(), AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
-        Self::ensure_project_row(&conn, chat.project_id.as_deref());
+        Self::ensure_project_row(&conn, chat.project_id.as_deref())?;
         conn.execute(
             "INSERT INTO chats (id, project_id, title, model_id, system_prompt, is_pinned, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -247,7 +248,7 @@ impl Database {
 
     pub fn update_chat_project(&self, id: &str, project_id: Option<&str>) -> Result<(), AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
-        Self::ensure_project_row(&conn, project_id);
+        Self::ensure_project_row(&conn, project_id)?;
         conn.execute(
             "UPDATE chats SET project_id = ?1 WHERE id = ?2",
             rusqlite::params![project_id, id],
@@ -291,15 +292,15 @@ impl Database {
     pub fn delete_chat(&self, id: &str) -> Result<(), AppError> {
         let mut conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
         let tx = conn.transaction()?;
-        let _ = tx.execute("DELETE FROM agent_checkpoints WHERE chat_id = ?1", [id]);
-        let _ = tx.execute(
+        tx.execute("DELETE FROM agent_checkpoints WHERE chat_id = ?1", [id])?;
+        tx.execute(
             "DELETE FROM agent_checkpoints WHERE chat_id = ?1",
             [format!("full_ctx:{}", id)],
-        );
-        let _ = tx.execute(
+        )?;
+        tx.execute(
             "DELETE FROM agent_checkpoints WHERE chat_id = ?1",
             [format!("tg_ctx:{}", id)],
-        );
+        )?;
         for tbl in [
             "chat_context_cache",
             "goal_states",
@@ -309,7 +310,7 @@ impl Database {
             "compaction_events",
             "checkpoints",
         ] {
-            let _ = tx.execute(&format!("DELETE FROM {} WHERE chat_id = ?1", tbl), [id]);
+            tx.execute(&format!("DELETE FROM {} WHERE chat_id = ?1", tbl), [id])?;
         }
         tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
         tx.commit()?;
@@ -317,20 +318,28 @@ impl Database {
     }
 
     pub fn create_message(&self, message: &Message) -> Result<(), AppError> {
-        let conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        use rusqlite::OptionalExtension;
+        let mut conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
         if message.role == "assistant" && !message.content.trim().is_empty() {
-            let mut chk = conn.prepare(
+            let mut chk = tx.prepare(
                 "SELECT role, content FROM messages WHERE chat_id = ?1 ORDER BY sequence_num DESC LIMIT 1"
             )?;
             let last_pair: Option<(String, String)> = chk
                 .query_row([&message.chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .ok();
+                .optional()?;
             if let Some((lr, lc)) = last_pair {
                 if lr == "assistant" && lc.trim() == message.content.trim() {
                     return Ok(());
                 }
             }
         }
+        Self::insert_message(&tx, message)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_message(conn: &rusqlite::Connection, message: &Message) -> Result<(), AppError> {
         conn.execute(
             "INSERT INTO messages (id, chat_id, role, content, model_id, reasoning_content, tool_calls, tool_call_id, sequence_num, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -347,10 +356,49 @@ impl Database {
                 message.created_at
             ],
         )?;
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE chats SET updated_at = ?1 WHERE id = ?2 AND updated_at < ?1",
             rusqlite::params![message.created_at, message.chat_id],
-        );
+        )?;
+        Ok(())
+    }
+
+    /// The incoming message is committed before inference. A stale result
+    /// must not overwrite a later send, edit or deletion during the turn.
+    pub fn finish_telegram_turn(
+        &self,
+        user_id: &str,
+        reply: &Message,
+        checkpoint: Option<&str>,
+        ui_json: &str,
+    ) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let id = &reply.chat_id;
+        let last: String = tx.query_row(
+            "SELECT id FROM messages WHERE chat_id = ?1 ORDER BY sequence_num DESC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if last != user_id {
+            return Err(AppError::InvalidState("Chat changed during Telegram turn".into()));
+        }
+        Self::insert_message(&tx, reply)?;
+        if let Some(json) = checkpoint {
+            for key in [id.clone(), format!("tg_ctx:{id}")] {
+                tx.execute(
+                    "INSERT OR REPLACE INTO agent_checkpoints (chat_id, history_json, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![key, json, reply.created_at],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO chat_context_cache (chat_id, title, messages_json, updated_at)
+             SELECT id, title, ?2, ?3 FROM chats WHERE id = ?1",
+            rusqlite::params![id, ui_json, reply.created_at],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -540,6 +588,77 @@ impl Database {
         Ok(())
     }
 
+
+    /// Store the UI snapshot and its searchable transcript in the same commit.
+    /// Streaming snapshots may contain an unfinished assistant message.
+    pub fn save_ui_history(
+        &self,
+        chat: &Chat,
+        messages_json: &str,
+        pairs: &[(String, String, Option<String>)],
+        pinned: Option<bool>,
+        streaming: bool,
+    ) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let id = &chat.id;
+        let now = chrono::Utc::now().to_rfc3339();
+        Self::ensure_project_row(&tx, chat.project_id.as_deref())?;
+        tx.execute(
+            "INSERT INTO chats (id, project_id, title, model_id, system_prompt, is_pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '', COALESCE(?5, 0), ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title,
+             model_id = COALESCE(NULLIF(excluded.model_id, ''), chats.model_id),
+             is_pinned = COALESCE(?5, chats.is_pinned), updated_at = excluded.updated_at",
+            rusqlite::params![id, chat.project_id, chat.title, chat.model_id, pinned, now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO chat_context_cache (chat_id, title, messages_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, chat.title, messages_json, now],
+        )?;
+        if !streaming {
+            let mut common = 0;
+            let mut seq = 0i64;
+            let mut divergent = false;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT role, content, sequence_num FROM messages WHERE chat_id = ?1 ORDER BY sequence_num",
+                )?;
+                let mut rows = stmt.query([id])?;
+                while let Some(row) = rows.next()? {
+                    let role: String = row.get(0)?;
+                    let content: String = row.get(1)?;
+                    if !pairs.get(common).is_some_and(|p| p.0 == role && p.1 == content) {
+                        divergent = true;
+                        break;
+                    }
+                    seq = row.get(2)?;
+                    common += 1;
+                }
+            }
+            if divergent {
+                tx.execute(
+                    "DELETE FROM messages WHERE chat_id = ?1 AND sequence_num > ?2",
+                    rusqlite::params![id, if common == 0 { -1 } else { seq }],
+                )?;
+                tx.execute(
+                    "DELETE FROM agent_checkpoints WHERE chat_id IN (?1, ?2, ?3)",
+                    rusqlite::params![id, format!("tg_ctx:{id}"), format!("full_ctx:{id}")],
+                )?;
+            }
+            for (role, content, model) in &pairs[common..] {
+                seq += 1;
+                tx.execute(
+                    "INSERT INTO messages (id, chat_id, role, content, model_id, sequence_num, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![uuid::Uuid::new_v4().to_string(), id, role, content, model, seq, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 
     pub fn sync_chat_context(&self, chat_id: &str, title: &str, messages_json: &str) -> Result<(), AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;

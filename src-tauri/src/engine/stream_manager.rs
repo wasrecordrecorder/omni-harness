@@ -34,6 +34,7 @@ pub struct LiveContextSnapshot {
 pub struct SessionHandle {
     pub chat_id: String,
     pub is_cancelled: Arc<AtomicBool>,
+    turn_used_tools: Arc<AtomicBool>,
     pub cancel_notify: Arc<Notify>,
     cancel_tx: Arc<watch::Sender<bool>>,
     cancel_rx: watch::Receiver<bool>,
@@ -50,6 +51,7 @@ impl SessionHandle {
         Self {
             chat_id: chat_id.into(),
             is_cancelled: Arc::new(AtomicBool::new(false)),
+            turn_used_tools: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             cancel_tx: Arc::new(cancel_tx),
             cancel_rx,
@@ -58,6 +60,14 @@ impl SessionHandle {
             intervention_rx: Arc::new(Mutex::new(rx)),
             live_context: Arc::new(std::sync::RwLock::new(LiveContextSnapshot::default())),
         }
+    }
+
+    pub fn set_turn_used_tools(&self, used: bool) {
+        self.turn_used_tools.store(used, Ordering::Relaxed);
+    }
+
+    pub fn turn_used_tools(&self) -> bool {
+        self.turn_used_tools.load(Ordering::Relaxed)
     }
 
     pub fn set_live_history(&self, history: Vec<crate::llm::request_compat::ChatMessage>) {
@@ -70,6 +80,16 @@ impl SessionHandle {
         if let Ok(mut guard) = self.live_context.write() {
             guard.streaming_text = text.to_string();
             guard.streaming_reasoning = reasoning.to_string();
+        }
+    }
+
+    pub fn append_streaming_delta(&self, delta: &str, reasoning: bool) {
+        if let Ok(mut live) = self.live_context.write() {
+            if reasoning {
+                live.streaming_reasoning.push_str(delta);
+            } else {
+                live.streaming_text.push_str(delta);
+            }
         }
     }
 
@@ -200,6 +220,19 @@ impl StreamManager {
             p.set_status(SessionStatus::Interrupted).await;
         }
         handle
+    }
+
+    // A Telegram turn may spend time downloading media before acquiring its
+    // chat lock. Never replace a desktop turn that started in that interval.
+    pub async fn try_create_session(&self, chat_id: &str) -> Option<SessionHandle> {
+        let mut map = self.sessions.write().await;
+        if map.get(chat_id).is_some_and(SessionHandle::is_active) {
+            return None;
+        }
+        let handle = SessionHandle::new(chat_id);
+        map.insert(chat_id.to_owned(), handle.clone());
+        Self::recount_locked(&map, &self.active_count);
+        Some(handle)
     }
 
     pub async fn get_session(&self, chat_id: &str) -> Option<SessionHandle> {

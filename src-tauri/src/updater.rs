@@ -203,15 +203,20 @@ pub async fn install_github_update(
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                if fname.is_empty() {
+                if !fname.eq_ignore_ascii_case("omni-harness.exe")
+                    && !fname.eq_ignore_ascii_case("WebView2Loader.dll")
+                {
                     continue;
                 }
                 let out_p = stage_clone.join(&fname);
-                let mut dest = std::fs::File::create(&out_p).map_err(|e| e.to_string())?;
+                let mut dest = std::fs::File::create_new(&out_p).map_err(|e| e.to_string())?;
                 std::io::copy(&mut file, &mut dest).map_err(|e| e.to_string())?;
                 if fname.eq_ignore_ascii_case("omni-harness.exe") {
                     new_exe = Some(out_p);
                 }
+            }
+            if !stage_clone.join("WebView2Loader.dll").is_file() {
+                return Err("Update archive has no WebView2Loader.dll".into());
             }
             let _ = std::fs::remove_file(&dl_clone);
         } else if low.ends_with(".exe") {
@@ -238,22 +243,48 @@ pub async fn install_github_update(
         let ps_script = stage_dir.join("apply_update.ps1");
         let esc_ps = |s: &str| s.replace('\'', "''");
         let script_body = format!(
-            "$pidToWait = {pid}\n\
-            for ($i = 0; $i -lt 60; $i++) {{\n\
-              if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
-              Start-Sleep -Milliseconds 250\n\
-            }}\n\
-            Copy-Item -LiteralPath '{staged}' -Destination '{target_exe}' -Force\n\
-            $dll = Join-Path '{stage_dir}' 'WebView2Loader.dll'\n\
-            if (Test-Path -LiteralPath $dll) {{ Copy-Item -LiteralPath $dll -Destination (Join-Path '{target_dir}' 'WebView2Loader.dll') -Force }}\n\
-            Start-Process -FilePath '{target_exe}'\n",
+            r#"$ErrorActionPreference = 'Stop'
+$target = '{target_exe}'
+$dll = Join-Path '{target_dir}' 'WebView2Loader.dll'
+$sourceDll = Join-Path '{stage_dir}' 'WebView2Loader.dll'
+$suffix = [guid]::NewGuid().ToString('N')
+$next = "$target.$suffix.new"
+$nextDll = "$dll.$suffix.new"
+$old = "$target.$suffix.bak"
+$oldDll = "$dll.$suffix.bak"
+if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{
+    Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue
+}}
+if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ throw 'Application is still running' }}
+try {{
+    [IO.File]::Copy('{staged}', $next)
+    if (Test-Path -LiteralPath $sourceDll) {{
+        [IO.File]::Copy($sourceDll, $nextDll)
+        if (Test-Path -LiteralPath $dll) {{
+            [IO.File]::Replace($nextDll, $dll, $oldDll)
+        }} else {{
+            [IO.File]::Move($nextDll, $dll)
+        }}
+    }}
+    [IO.File]::Replace($next, $target, $old)
+    Start-Process -FilePath $target
+}} catch {{
+    if (Test-Path -LiteralPath $old) {{ [IO.File]::Replace($old, $target, $null) }}
+    if (Test-Path -LiteralPath $oldDll) {{ [IO.File]::Replace($oldDll, $dll, $null) }}
+    Start-Process -FilePath $target
+    throw
+}} finally {{
+    Remove-Item -LiteralPath $next,$nextDll -Force -ErrorAction SilentlyContinue
+}}
+Remove-Item -LiteralPath $old,$oldDll -Force -ErrorAction SilentlyContinue
+"#,
             pid = pid,
             staged = esc_ps(&staged_exe.to_string_lossy()),
             target_exe = esc_ps(&current_exe.to_string_lossy()),
             stage_dir = esc_ps(&stage_dir.to_string_lossy()),
             target_dir = esc_ps(&target_dir.to_string_lossy()),
         );
-        std::fs::write(&ps_script, script_body).map_err(|e| e.to_string())?;
+        std::fs::write(&ps_script, format!("\u{feff}{script_body}")).map_err(|e| e.to_string())?;
         std::process::Command::new("powershell")
             .args([
                 "-NoProfile",

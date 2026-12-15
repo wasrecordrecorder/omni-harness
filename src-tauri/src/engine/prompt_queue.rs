@@ -30,6 +30,10 @@ pub struct QueuedPrompt {
     pub priority: String,
     #[serde(default)]
     pub attachments: Vec<QueuedAttachment>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub interrupted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tg_chat_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,165 +50,198 @@ impl QueuedPrompt {
             source: source.to_string(),
             priority: "normal".to_string(),
             attachments: Vec::new(),
+            running: false,
+            interrupted: false,
             tg_chat_id: None,
             tg_message_id: None,
         }
     }
 }
 
+type Queues = HashMap<String, Vec<QueuedPrompt>>;
+
 pub struct PromptQueue {
-    chats: Arc<RwLock<HashMap<String, Vec<QueuedPrompt>>>>,
+    chats: Arc<RwLock<Queues>>,
     path: PathBuf,
-    write_lock: Arc<tokio::sync::Mutex<()>>,
+    load_error: Option<String>,
 }
 
 impl PromptQueue {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("prompt_queues.json");
-        let mut chats: HashMap<String, Vec<QueuedPrompt>> = HashMap::new();
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<QueuedPrompt>>>(&raw) {
-                chats = parsed;
+        let loaded = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Queues>(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Queues::new()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (mut chats, load_error) = match loaded {
+            Ok(chats) => (chats, None),
+            Err(error) => (Queues::new(), Some(error)),
+        };
+        for item in chats.values_mut().flatten() {
+            if item.running {
+                item.running = false;
+                item.interrupted = true;
             }
         }
         Self {
             chats: Arc::new(RwLock::new(chats)),
             path,
-            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            load_error,
         }
     }
 
-    async fn persist(&self) {
-        let _guard = self.write_lock.lock().await;
-        let mut snapshot = {
-            let guard = self.chats.read().await;
-            guard.clone()
-        };
-        for bucket in snapshot.values_mut() {
-            for item in bucket.iter_mut() {
-                for att in item.attachments.iter_mut() {
-                    if !att.path.trim().is_empty() && att.data_url.as_ref().map(|u| u.len() > 4096).unwrap_or(false) {
-                        att.data_url = None;
-                    }
-                }
-            }
+    // Publish a mutation only after its durable copy succeeds. Never replay an
+    // interrupted claim automatically: the external action may already have run.
+    async fn update<T: Send>(
+        &self,
+        chat: &str,
+        change: impl FnOnce(&mut Vec<QueuedPrompt>) -> T + Send,
+    ) -> Result<T, String> {
+        if let Some(e) = &self.load_error {
+            return Err(format!("Cannot read prompt queue: {e}"));
+        }
+        let mut current = self.chats.clone().write_owned().await;
+        let mut next = current.clone();
+        let bucket = next.entry(chat.to_owned()).or_default();
+        let result = change(bucket);
+        if bucket.is_empty() {
+            next.remove(chat);
         }
         let path = self.path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-                let _ = crate::db::atomic_write(&path, json.as_bytes());
+        // Keep the guard in the worker. Cancellation cannot leave memory
+        // behind a completed rename or let a newer write overtake it.
+        tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+            crate::db::atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+            *current = next;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(result)
+    }
+
+    pub async fn try_list(&self, chat: &str) -> Result<Vec<QueuedPrompt>, String> {
+        if let Some(error) = &self.load_error {
+            return Err(format!("Cannot read prompt queue: {error}"));
+        }
+        Ok(self.list(chat).await)
+    }
+
+    pub async fn list(&self, chat: &str) -> Vec<QueuedPrompt> {
+        self.chats
+            .read()
+            .await
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .filter(|item| !item.running)
+            .cloned()
+            .collect()
+    }
+
+    pub async fn add(&self, item: QueuedPrompt) -> Result<Vec<QueuedPrompt>, String> {
+        let chat = item.chat_id.clone();
+        self.update(&chat, |items| {
+            if item.priority == "intervention" {
+                items.insert(0, item);
+            } else {
+                items.push(item);
             }
         })
-        .await;
+        .await?;
+        Ok(self.list(&chat).await)
     }
 
-    pub async fn list(&self, chat_id: &str) -> Vec<QueuedPrompt> {
-        self.chats
-            .read()
-            .await
-            .get(chat_id)
-            .cloned()
-            .unwrap_or_default()
+    pub async fn remove(&self, chat: &str, id: &str) -> Result<Vec<QueuedPrompt>, String> {
+        let removed = self
+            .update(chat, |items| {
+                let len = items.len();
+                items.retain(|i| i.id != id || i.running);
+                items.len() != len
+            })
+            .await?;
+        if !removed {
+            return Err("Task already claimed or removed".into());
+        }
+        Ok(self.list(chat).await)
     }
 
-    pub async fn add(&self, item: QueuedPrompt) -> Vec<QueuedPrompt> {
-        let chat_id = item.chat_id.clone();
-        let is_priority = item.priority == "intervention";
-        let result = {
-            let mut guard = self.chats.write().await;
-            let bucket = guard.entry(chat_id.clone()).or_default();
-            if is_priority {
-                bucket.insert(0, item);
-            } else {
-                bucket.push(item);
-            }
-            bucket.clone()
-        };
-        self.persist().await;
-        result
-    }
-
-    pub async fn remove(&self, chat_id: &str, id: &str) -> Vec<QueuedPrompt> {
-        let result = {
-            let mut guard = self.chats.write().await;
-            let mut out = Vec::new();
-            if let Some(bucket) = guard.get_mut(chat_id) {
-                bucket.retain(|i| i.id != id);
-                out = bucket.clone();
-                if bucket.is_empty() {
-                    guard.remove(chat_id);
+    pub async fn finish(&self, chat: &str, id: &str, accepted: bool) -> Result<(), String> {
+        self.update(chat, |items| {
+            if let Some(pos) = items.iter().position(|i| i.id == id && i.running) {
+                if accepted {
+                    items.remove(pos);
+                } else {
+                    items[pos].running = false;
+                    items[pos].interrupted = true;
                 }
             }
-            out
-        };
-        self.persist().await;
-        result
+        })
+        .await
     }
 
-    pub async fn take_next(&self, chat_id: &str) -> Option<QueuedPrompt> {
-        let taken = {
-            let mut guard = self.chats.write().await;
-            match guard.get_mut(chat_id) {
-                Some(bucket) if !bucket.is_empty() => {
-                    let item = bucket.remove(0);
-                    if bucket.is_empty() {
-                        guard.remove(chat_id);
-                    }
-                    Some(item)
-                }
-                _ => None,
+    pub async fn take_next(
+        &self,
+        chat: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<QueuedPrompt>, String> {
+        if self.chats.read().await.get(chat).is_none_or(Vec::is_empty) {
+            return Ok(None);
+        }
+        self.claim(chat, None, None, expected).await
+    }
+
+    pub async fn take_specific(
+        &self,
+        chat: &str,
+        id: &str,
+    ) -> Result<Option<QueuedPrompt>, String> {
+        self.claim(chat, Some(id), None, None).await
+    }
+
+    pub async fn take_telegram(
+        &self,
+        chat: &str,
+        target: i64,
+    ) -> Result<Option<QueuedPrompt>, String> {
+        if self.chats.read().await.get(chat).is_none_or(Vec::is_empty) {
+            return Ok(None);
+        }
+        self.claim(chat, None, Some(target), None).await
+    }
+
+    async fn claim(
+        &self,
+        chat: &str,
+        id: Option<&str>,
+        target: Option<i64>,
+        expected: Option<&str>,
+    ) -> Result<Option<QueuedPrompt>, String> {
+        self.update(chat, |items| {
+            if items.iter().any(|i| i.running) {
+                return None;
             }
-        };
-        if taken.is_some() {
-            self.persist().await;
-        }
-        taken
-    }
-
-    pub async fn take_specific(&self, chat_id: &str, id: &str) -> Option<QueuedPrompt> {
-        let taken = {
-            let mut guard = self.chats.write().await;
-            match guard.get_mut(chat_id) {
-                Some(bucket) => {
-                    let pos = bucket.iter().position(|i| i.id == id);
-                    let item = pos.map(|p| bucket.remove(p));
-                    if bucket.is_empty() {
-                        guard.remove(chat_id);
-                    }
-                    item
-                }
-                None => None,
+            let item = match id {
+                Some(id) => items.iter_mut().find(|i| i.id == id)?,
+                None => items.first_mut().filter(|i| !i.interrupted)?,
+            };
+            if expected.is_some_and(|id| item.id != id) {
+                return None;
             }
-        };
-        if taken.is_some() {
-            self.persist().await;
-        }
-        taken
+            if target.is_some() && item.tg_chat_id != target {
+                return None;
+            }
+            item.running = true;
+            Some(item.clone())
+        })
+        .await
     }
 
-    pub async fn clear(&self, chat_id: &str) -> Vec<QueuedPrompt> {
-        {
-            let mut guard = self.chats.write().await;
-            guard.remove(chat_id);
-        }
-        self.persist().await;
-        Vec::new()
-    }
-
-    pub async fn peek(&self, chat_id: &str) -> Option<QueuedPrompt> {
-        self.chats
-            .read()
-            .await
-            .get(chat_id)
-            .and_then(|b| b.first().cloned())
-    }
-
-    pub async fn is_empty(&self, chat_id: &str) -> bool {
-        self.chats
-            .read()
-            .await
-            .get(chat_id)
-            .map(|b| b.is_empty())
-            .unwrap_or(true)
+    pub async fn clear(&self, chat: &str) -> Result<Vec<QueuedPrompt>, String> {
+        self.update(chat, |items| items.retain(|i| i.running))
+            .await?;
+        Ok(Vec::new())
     }
 }

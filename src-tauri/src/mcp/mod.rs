@@ -502,7 +502,6 @@ impl McpServerCatalog {
         };
 
         let cfg = srv.config.clone();
-        let is_stdio = matches!(srv.connection, McpTransportConnection::Stdio(_));
         let mut active_srv = srv;
 
         if let McpTransportConnection::Stdio(conn) = &active_srv.connection {
@@ -518,31 +517,13 @@ impl McpServerCatalog {
 
         let call_params = McpCallToolParams {
             name: tool_name.to_string(),
-            arguments: arguments.clone(),
+            arguments,
         };
 
-        let res = match active_srv
+        // A dropped reply cannot tell us whether a tool already took effect.
+        let res = active_srv
             .send_request("tools/call", Some(json!(call_params)))
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if is_stdio => {
-                self.connect_server(&cfg).await.map_err(|re| format!("{}; reconnect failed: {}", err, re))?;
-                let map = self.servers.read().await;
-                let reconnected = map
-                    .get(server_name)
-                    .cloned()
-                    .ok_or_else(|| format!("Server '{}' missing after reconnect", server_name))?;
-                let retry_params = McpCallToolParams {
-                    name: tool_name.to_string(),
-                    arguments,
-                };
-                reconnected
-                    .send_request("tools/call", Some(json!(retry_params)))
-                    .await?
-            }
-            Err(err) => return Err(err),
-        };
+            .await?;
 
         let parsed: McpCallToolResult = serde_json::from_value(res)
             .map_err(|e| format!("Failed to parse tools/call result: {}", e))?;

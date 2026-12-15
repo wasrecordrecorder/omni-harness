@@ -1,6 +1,6 @@
 # OmniHarness
 
-[![Version](https://img.shields.io/badge/version-1.0.6-brightgreen.svg)](https://github.com/wasrecordrecorder/omni-harness/releases)
+[![Version](https://img.shields.io/badge/version-1.0.7-brightgreen.svg)](https://github.com/wasrecordrecorder/omni-harness/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?logo=windows&logoColor=white)](https://github.com/wasrecordrecorder/omni-harness)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2.2-FFC131?logo=tauri&logoColor=black)](https://tauri.app/)
@@ -35,12 +35,13 @@
 - **Visual Subagent Manager**: Built-in UI tab to create, edit, lint, test, and manage custom agent profiles (`.omni/agents/*.md`).
 
 ### 4. Comprehensive Tool Ecosystem
-- **Atomic File Operations**: `read_file`, `edit_file`, `write_file`, and `patch_file` with SHA-256 integrity validation, unified diff support, and trash-backed deletion.
+- **Atomic File Operations**: `read_file`, `edit_file`, `write_file`, and `patch_file` with BLAKE3 change detection, unified diff support, and trash-backed deletion.
 - **Workspace Discovery**: High-speed regex `grep`, glob search, and `code_intel` supporting AST symbol extraction and compiler diagnostics (`cargo check`, `svelte-check`, `tsc`).
-- **ConPTY Terminal Streaming & Containment**: Real pseudoterminal (PTY) execution via `terminal_exec` and `terminal_io` with Win32 Job Object containment (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+- **Terminal streaming** uses redirected process streams for `terminal_exec` and terminal_io. Interactive console behavior can differ from a native terminal.
 - **Browser Automation (CDP)**: Headless web preview inspection, console error capturing, and screenshots via Chrome DevTools Protocol (`inspect_preview`).
 - **Cross-Chat Inspection**: Query conversation history and inspect workspaces across sessions via `cross_chat`.
-- **State Checkpoints & Snapshot Rewind**: Content-addressed Git-like checkpointing (`.harness/objects`) for instant workspace rollback.
+- **File snapshots and checkpoints** store workspace data in SQLite and the content-addressed store at .harness/objects. File rollback checks the on-disk content before restoring. Conversation rewind is separate. Checkpoint restore skips large files and does not remove newly created files.
+- **Queue recovery** keeps pending work in prompt_queues.json. After a crash, review interrupted tasks before resending them. External actions may already have completed.
 
 ### 5. Structured Task Contracts & Plan Mode
 - **Task Board / Todo Contract**: Interactive visual widget for tracking multi-step execution states (`pending`, `in_progress`, `completed`, `failed`).
@@ -52,16 +53,16 @@
 - **Rich Media & Formatting**: Inline LaTeX math rendering via KaTeX, interactive visual cards (`InteractiveVizCard`), inline audio/video playback, and color highlighters.
 
 ### 7. In-App GitHub Updater
-- **Automated Update Detection**: Periodically polls GitHub Releases API for new releases.
+- **Automated Update Detection**: Checks GitHub Releases on startup.
 - **One-Click Update**: Downloads the latest release archive in the background, extracts binaries, swaps `omni-harness.exe` and `WebView2Loader.dll`, and restarts the application seamlessly.
 
 ### 8. Model Context Protocol (MCP) & Skills
 - **MCP Client**: Client catalog for connecting and multiplexing external Model Context Protocol servers.
-- **Extensible Skills**: Automatic discovery and prompt injection of workspace and local skills (`.omniharness/skills`).
+- **Extensible Skills** are discovered in the skills folder under the application data directory.
 
 ### 9. Persistent SQLite Memory & Disk Settings
 - **Embedded SQLite Storage**: `rusqlite` database persisting chat history, session state, key pools, and long-term memory entries (`memory_tool`).
-- **Project Source of Truth**: External Markdown summaries (`project_summary`) stored in `%LOCALAPPDATA%\OmniHarness\`.
+- **Project Source of Truth**: External Markdown summaries (`project_summary`) stored in `%LOCALAPPDATA%\.omni-harness\`.
 - **Disk Persistence**: Application configuration saved to disk (`settings.json`).
 
 ### 10. Remote Telegram Bridge
@@ -97,7 +98,7 @@ flowchart TD
 
     subgraph OS ["Windows 11 Native Subsystems"]
         WinJob["Win32 Job Objects (Containment)"]
-        PTY["ConPTY (PowerShell / Shell)"]
+        PTY["Process pipes (PowerShell / Shell)"]
         Phantom["Phantom Computer Use (UIA + Ghost Input)"]
         PrintWindow["PrintWindow Capture / Win32 GDI"]
         CDP["Chrome DevTools Protocol (CDP)"]
@@ -150,15 +151,15 @@ omni-harness/
 │   │   ├── engine/                    # Agent loop, subagents, context compaction, task contracts
 │   │   ├── llm/                       # Adapters, Antigravity OAuth client, account routing
 │   │   ├── mcp/                       # Model Context Protocol client
-│   │   ├── scheduler/                 # Autonomous goal scheduler & debate swarm
+│   │   ├── scheduler/                 # Scheduler and debate modules (no startup scheduling loop)
 │   │   ├── skills/                    # Skills catalog and prompt injection
 │   │   ├── speech/                    # Speech-to-text integration
 │   │   ├── telegram/                  # Telegram bot bridge & media distribution
-│   │   ├── tools/                     # Phantom Computer Use, ConPTY, workspace tools
+│   │   ├── tools/                     # Phantom Computer Use, terminal, workspace tools
 │   │   │   ├── desktop_uia.rs         # Win32 COM UIAutomation bridge
 │   │   │   ├── ghost_input.rs         # Background ghost mouse & keyboard input
 │   │   │   ├── phantom_session.rs     # Off-screen desktop & window staging
-│   │   │   └── process_pty.rs         # ConPTY pseudoterminal streaming
+│   │   │   └── process_pty.rs         # Terminal process management
 │   │   ├── updater.rs                 # In-app GitHub release updater
 │   │   ├── themes.rs                  # CSS themes and variable injection
 │   │   ├── lib.rs                     # Tauri command declarations & app setup
@@ -251,7 +252,9 @@ Each release automatically produces:
 ## Configuration & Storage
 
 OmniHarness stores local configuration, credentials, and databases in:
-`%LOCALAPPDATA%\OmniHarness\`
+`%LOCALAPPDATA%\.omni-harness\`
+
+With a `portable.marker` file beside the executable or in the working directory, data is stored in `.omni-harness` beside the executable.
 
 - `omni_harness.db`: SQLite database for chats, message history, token caches, and long-term memory.
 - `settings.json`: UI and system preferences (updater, appearance, models).

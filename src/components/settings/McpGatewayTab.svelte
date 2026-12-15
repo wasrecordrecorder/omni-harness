@@ -155,7 +155,7 @@ function openEditForm(srv: McpServerUi) {
   formName = srv.name;
   formTransport = srv.transport;
   formCommand = srv.command;
-  formArgsText = srv.args.join(' ');
+  formArgsText = JSON.stringify(srv.args);
   formEnvText = JSON.stringify(srv.env, null, 2);
   formUrl = srv.url;
   formEnabled = srv.isEnabled;
@@ -187,7 +187,17 @@ async function handleSaveServer(e: Event) {
     }
   }
 
-  const argsArr = formArgsText.trim() ? formArgsText.trim().split(/\s+/) : [];
+  let argsArr: string[] = [];
+  if (formTransport === 'stdio' && formArgsText.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(formArgsText);
+      if (!Array.isArray(parsed) || parsed.some((v) => typeof v !== 'string')) throw new Error();
+      argsArr = parsed;
+    } catch {
+      feedback = { type: 'err', text: 'Arguments must be a JSON array of strings.' };
+      return;
+    }
+  }
   const now = new Date().toISOString();
   const existing = editingId ? servers.find((s) => s.id === editingId) : null;
 
@@ -206,6 +216,10 @@ async function handleSaveServer(e: Event) {
 
   try {
     if (editingId) {
+      if (existing && existing.status === 'connected') {
+        await invoke('disconnect_mcp_server', { name: existing.name });
+        existing.status = 'disconnected';
+      }
       await invoke('update_mcp_server', { server: payload });
       feedback = { type: 'ok', text: `Updated "${cleanName}".` };
     } else {
@@ -425,11 +439,11 @@ async function toggleConnection(server: McpServerUi) {
             />
           </label>
           <label class="block space-y-1">
-            <span class="text-[11px] text-[#A3A3AA]">Arguments (space-separated)</span>
+            <span class="text-[11px] text-[#A3A3AA]">Arguments (JSON array)</span>
             <input
               bind:value={formArgsText}
               type="text"
-              placeholder="-y @modelcontextprotocol/server-filesystem D:/Project"
+              placeholder={'["-y", "@modelcontextprotocol/server-filesystem", "D:/My Project"]'}
               class="w-full px-3 py-1.5 rounded-[6px] bg-[#121214] border border-white/[0.08] font-mono text-xs text-[#E5E5E8] outline-none"
             />
           </label>

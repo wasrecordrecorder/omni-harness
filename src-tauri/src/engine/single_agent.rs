@@ -381,6 +381,7 @@ impl SingleAgentRunner {
     }
 
     async fn run_cache_safe_compaction(
+        session: &SessionHandle,
         client: &reqwest::Client,
         provider_name: &str,
         base_url: &str,
@@ -421,25 +422,29 @@ impl SingleAgentRunner {
         };
 
         let (tx, mut rx) = mpsc::channel(64);
-        let p = provider_name.to_string();
-        let b = base_url.to_string();
-        let ap = api_protocol.map(|s| s.to_string());
-        let kp = key_pool.clone();
-        let cr = caps_registry.clone();
-        let c = client.clone();
-
-        let join = tokio::spawn(async move {
-            dispatch_stream_with_protocol(&c, &p, &b, ap.as_deref(), &kp, &cr, req, tx).await
-        });
-
-        let mut summary = String::new();
-        while let Some(evt) = rx.recv().await {
-            if let StreamEvent::ContentDelta { delta } = evt {
-                summary.push_str(&delta);
+        let request = dispatch_stream_with_protocol(
+            client, provider_name, base_url, api_protocol, key_pool, caps_registry, req, tx,
+        );
+        let collect = async {
+            let mut summary = String::new();
+            let mut error = None;
+            while let Some(evt) = rx.recv().await {
+                match evt {
+                    StreamEvent::ContentDelta { delta } => summary.push_str(&delta),
+                    StreamEvent::Error { error: e } => error = Some(e),
+                    _ => {}
+                }
             }
-        }
-        let res = join.await.map_err(|e| e.to_string())?;
+            (summary, error)
+        };
+        let (res, (summary, error)) = tokio::select! {
+            _ = session.cancelled() => return Err("User canceled execution".into()),
+            result = async { tokio::join!(request, collect) } => result,
+        };
         res.map_err(|e| e.to_string())?;
+        if let Some(error) = error {
+            return Err(error);
+        }
         if summary.trim().is_empty() {
             return Err("Empty compaction summary".to_string());
         }
@@ -565,6 +570,8 @@ impl SingleAgentRunner {
         history: &mut Vec<ChatMessage>,
         event_sender: mpsc::Sender<StreamEvent>,
     ) -> Result<TaskStateEnum, String> {
+        session.set_turn_used_tools(false);
+        let _restore_windows = crate::tools::phantom_session::RestoreChatWindows(chat_id);
         let mut state = TaskStateEnum::Created;
         let _ = state.transition(TaskStateEnum::Planning);
 
@@ -649,6 +656,7 @@ impl SingleAgentRunner {
                 false,
             );
             let summary = Self::run_cache_safe_compaction(
+                session,
                 http_client,
                 provider_name,
                 base_url,
@@ -784,7 +792,9 @@ impl SingleAgentRunner {
                             .iter_mut()
                             .find(|pt| matches!(pt, crate::llm::request_compat::ContentPart::Text { .. }))
                         {
-                            *text = final_prompt;
+                            // Preserve attachment notes prepared by the transport.
+                            let notes = text.strip_prefix(user_prompt).unwrap_or(text).to_owned();
+                            *text = format!("{final_prompt}{notes}");
                         } else {
                             parts.insert(0, crate::llm::request_compat::ContentPart::Text { text: final_prompt });
                         }
@@ -911,6 +921,7 @@ impl SingleAgentRunner {
                     ("tier3_session_memory", mem_md)
                 } else {
                     let res = Self::run_cache_safe_compaction(
+                        session,
                         http_client,
                         provider_name,
                         base_url,
@@ -1036,6 +1047,7 @@ impl SingleAgentRunner {
                 let cr = caps_registry.clone();
                 let req_clone = chat_req.clone();
 
+                session.clear_streaming_buffers();
                 let stream_join = tokio::spawn(async move {
                     crate::llm::dispatch_stream_with_protocol(&client, &provider, &base, proto_owned.as_deref(), &kp, &cr, req_clone, stream_tx).await
                 });
@@ -1082,7 +1094,7 @@ impl SingleAgentRunner {
                     match &evt {
                         StreamEvent::ContentDelta { delta } => {
                             assistant_text.push_str(delta);
-                            session.set_streaming_buffers(&assistant_text, &assistant_reasoning);
+                            session.append_streaming_delta(delta, false);
                             if !suppress_content_stream {
                                 if !content_prefix_flushed {
                                     content_prefix_buffer.push_str(delta);
@@ -1100,7 +1112,7 @@ impl SingleAgentRunner {
                         }
                         StreamEvent::ReasoningDelta { delta } => {
                             assistant_reasoning.push_str(delta);
-                            session.set_streaming_buffers(&assistant_text, &assistant_reasoning);
+                            session.append_streaming_delta(delta, true);
                             let _ = event_sender.send(evt.clone()).await;
                         }
                         StreamEvent::ToolCallDelta { id, name, arguments_delta, .. } => {
@@ -1284,6 +1296,7 @@ impl SingleAgentRunner {
                             ContextBuilder::micro_prune(history, 12_000, 4);
                             ContextBuilder::tier2_dedup_and_clean(history);
                             let summary = Self::run_cache_safe_compaction(
+                                session,
                                 http_client,
                                 provider_name,
                                 base_url,
@@ -1555,6 +1568,7 @@ Complete all remaining items and mark each one as completed via task_board(actio
                 .count() as u32;
             tools_called_this_turn = tools_called_this_turn.saturating_add(real_tools_in_step);
             if real_tools_in_step > 0 {
+                session.set_turn_used_tools(true);
                 history.retain(|m| m.name.as_deref() != Some("ephemeral_grounding_nudge"));
             }
 
@@ -2543,7 +2557,6 @@ Complete all remaining items and mark each one as completed via task_board(actio
 
         if !session.is_active() {
             let _ = tools.pty_manager.kill_all_for_chat(chat_id);
-            crate::tools::phantom_session::restore_all_staged_windows(true);
             Self::save_checkpoint(db, chat_id, history);
             let _ = event_sender
                 .send(StreamEvent::Error {
@@ -2586,7 +2599,6 @@ Complete all remaining items and mark each one as completed via task_board(actio
         }
 
         history.retain(|m| m.name.as_deref() != Some("ephemeral_grounding_nudge"));
-        crate::tools::phantom_session::restore_all_staged_windows(true);
         session.clear_streaming_buffers();
         session.clear_running_tools();
         session.set_live_history(history.clone());

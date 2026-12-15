@@ -978,6 +978,9 @@ async fn parse_antigravity_sse(
         }
     }
 
+    if finish_reason.is_none() {
+        return Err(LlmError::StreamError("Stream ended before the provider confirmed completion".into()));
+    }
     let _ = sender
         .send(StreamEvent::Finish {
             finish_reason,

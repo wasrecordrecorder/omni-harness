@@ -81,19 +81,13 @@ jobs:
 
           Copy-Item "src-tauri\target\release\omni-harness.exe" -Destination $pkgDir -Force
 
-          # Locate x64 WebView2Loader.dll in target directory
-          $dllItem = Get-ChildItem -Path "src-tauri\target" -Filter "WebView2Loader.dll" -Recurse |
-            Where-Object { ($_.FullName -match "\\x64\\" -or $_.DirectoryName -match "x64") -and $_.Length -gt 100000 } |
-            Select-Object -First 1
-
-          if (-not $dllItem) {
-            $dllItem = Get-ChildItem -Path "src-tauri\target" -Filter "WebView2Loader.dll" -Recurse |
-              Where-Object { $_.Length -gt 100000 } |
-              Select-Object -First 1
-          }
-
-          if (-not $dllItem) {
-            throw "WebView2Loader.dll not found in src-tauri\target"
+          $dllItem = Get-ChildItem -Path "src-tauri\target\release\build\webview2-com-sys-*\out\x64\WebView2Loader.dll" -File |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+          if (-not $dllItem) { throw "Missing release x64 WebView2Loader.dll" }
+          $bytes = [IO.File]::ReadAllBytes($dllItem.FullName)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+            throw "WebView2Loader.dll is not an AMD64 PE image"
           }
 
           Write-Output "Found WebView2Loader.dll at: $($dllItem.FullName) ($($dllItem.Length) bytes)"

@@ -100,13 +100,32 @@ fn is_interactive_control_type(id: i32) -> bool {
 }
 
 #[cfg(windows)]
+struct ComScope(bool);
+
+#[cfg(windows)]
+impl ComScope {
+    unsafe fn enter() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        Self(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
 unsafe fn create_uia() -> Result<windows::Win32::UI::Accessibility::IUIAutomation, String> {
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        CoCreateInstance, CLSCTX_INPROC_SERVER,
     };
     use windows::Win32::UI::Accessibility::CUIAutomation;
 
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
         .map_err(|e| format!("Failed to initialize UIAutomation COM: {}", e))
 }
@@ -189,6 +208,7 @@ pub fn inspect_window_uia(
         let mut summaries: Vec<UiaElementSummary> = Vec::new();
         let mut cached_list: Vec<CachedUiaElement> = Vec::new();
 
+        let _com = ComScope::enter();
         if let Ok(uia) = create_uia() {
             if let (Ok(root_el), Ok(true_cond), Ok(cache_req)) = (
                 uia.ElementFromHandle(HWND(root_hwnd as *mut core::ffi::c_void)),
@@ -476,6 +496,7 @@ pub fn execute_uia_action(
             })
             .map(|s| s.to_lowercase());
 
+        let _com = ComScope::enter();
         let uia = create_uia()?;
         let root_el = uia
             .ElementFromHandle(HWND(root_hwnd as *mut core::ffi::c_void))

@@ -1,4 +1,5 @@
 <script lang="ts">
+import { tick } from 'svelte';
 import { fly, slide } from 'svelte/transition';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.svelte';
@@ -8,6 +9,34 @@ import TimelineBlock from './TimelineBlock.svelte';
 import InteractiveVizCard from './InteractiveVizCard.svelte';
 import { attachPressScale } from '../lib/motion';
 import { isInternalArtifactTool } from '../lib/toolMapper';
+
+function previewImages(node: HTMLElement, html: string) {
+  let generation = 0;
+  function update(content: string): void {
+    const current = ++generation;
+    if (!content.includes('<img')) return;
+    void tick().then(() => {
+      if (current !== generation) return;
+      for (const img of node.querySelectorAll('img')) {
+        if (!img.src || img.closest('a,button')) continue;
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
+        img.setAttribute('aria-label', img.alt || 'Preview image');
+        img.onclick = (event) => {
+          event.stopPropagation();
+          chatStore.openImagePreview(img.src, img.alt || undefined);
+        };
+        img.onkeydown = (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          img.click();
+        };
+      }
+    });
+  }
+  update(html);
+  return { update, destroy: () => { generation++; } };
+}
 
 let {
   message,
@@ -29,7 +58,7 @@ let {
 
 let isEditing = $state<boolean>(false);
 let editText = $state<string>('');
-let rollbackFilesChecked = $state<boolean>(true);
+let rollbackFilesChecked = $state<boolean>(false);
 let copied = $state<boolean>(false);
 let errorCopied = $state<boolean>(false);
 let isUserExpanded = $state<boolean>(false);
@@ -434,7 +463,7 @@ function handleContainerClick(event: MouseEvent) {
               <span class="w-4 h-4 rounded-[4px] border flex items-center justify-center transition-colors {rollbackFilesChecked ? 'bg-[#1E1E22] border-white/[0.3] text-[#EDEDEF]' : 'bg-[#121214] border-white/[0.12] text-transparent'}">
                 <Icon name="check" class="w-3 h-3" strokeWidth={2.2} />
               </span>
-              <span>Rollback file modifications to snapshot</span>
+              <span>Undo recorded write, edit and patch operations after this message</span>
             </button>
 
             <div class="flex items-center gap-2">
@@ -573,20 +602,10 @@ function handleContainerClick(event: MouseEvent) {
       {/if}
 
       {#if splitPipeline.finalContent}
-        <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
         <div
+          use:previewImages={parsedMarkdown.html}
           data-omni-message-prose=""
           class="markdown-prose font-sans text-[15px] text-[#EDEDEF] leading-relaxed select-text"
-          onclick={(e) => {
-            const target = e.target as HTMLElement | null;
-            if (target && target.tagName === 'IMG') {
-              const img = target as HTMLImageElement;
-              if (img.src) {
-                e.stopPropagation();
-                chatStore.openImagePreview(img.src, img.alt || undefined);
-              }
-            }
-          }}
         >
           {@html parsedMarkdown.html}
         </div>

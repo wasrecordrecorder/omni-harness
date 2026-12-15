@@ -384,6 +384,9 @@ pub async fn stream_google_gemini(
                 }
             }
 
+            if finish_reason.is_none() {
+                return Err(LlmError::StreamError("Stream ended before the provider confirmed completion".into()));
+            }
             let _ = sender
                 .send(StreamEvent::Finish {
                     finish_reason,

@@ -281,161 +281,113 @@ pub fn atomic_restore_batch(
     let root = Path::new(&manifest.workspace_root);
     let obj_dir = objects_dir(&manifest.workspace_root);
 
-    let mut dirty_external_files = Vec::new();
     let mut skipped_large_files = Vec::new();
-    let mut staged: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
-    let mut to_restore_paths: HashSet<String> = HashSet::new();
-
+    struct Pending {
+        target: PathBuf,
+        temporary: PathBuf,
+        backup: Option<PathBuf>,
+    }
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.temporary);
+            if let Some(path) = &self.backup {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let mut staged = Vec::new();
     for entry in &manifest.entries {
-        to_restore_paths.insert(entry.path.clone());
+        if entry.skipped_large {
+            skipped_large_files.push(entry.path.clone());
+            continue;
+        }
         let target = crate::tools::path_norm::validate_path_with_base(
             &entry.path,
             Some(root),
             std::slice::from_ref(&root.to_path_buf()),
         )?;
 
-        if let Some(exp_map) = expected_hashes {
-            if let Some(exp_hash) = exp_map.get(&entry.path) {
-                if target.exists() {
-                    if let Ok(cur_hash) = hash_file_streaming(&target) {
-                        if &cur_hash != exp_hash {
-                            dirty_external_files.push(entry.path.clone());
-                        }
-                    }
-                }
+        if target.try_exists().map_err(|e| e.to_string())? {
+            let hash = hash_file_streaming(&target)?;
+            if hash == entry.blob_hash {
+                continue;
+            }
+            if expected_hashes.and_then(|m| m.get(&entry.path)) != Some(&hash) {
+                return Err(format!("Unexpected external changes to '{}'", entry.path));
             }
         }
 
-        if entry.skipped_large {
-            skipped_large_files.push(entry.path.clone());
-            continue;
+        let bytes = fs::read(obj_dir.join(&entry.blob_hash))
+            .map_err(|e| format!("Cannot read snapshot for '{}': {e}", entry.path))?;
+        if hash_bytes_hex(&bytes) != entry.blob_hash {
+            return Err(format!("Damaged snapshot for '{}'", entry.path));
         }
-
-        let obj_path = obj_dir.join(&entry.blob_hash);
-        if !obj_path.is_file() {
-            for (_, tmp, _) in &staged {
-                let _ = fs::remove_file(tmp);
-            }
-            return Err(format!(
-                "Missing blob {} for '{}' in .harness/objects",
-                entry.blob_hash, entry.path
-            ));
-        }
-
-        let write_target = if fs::symlink_metadata(&target)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
+        let target = if target.is_symlink() {
             let resolved = fs::canonicalize(&target).map_err(|e| e.to_string())?;
             if !crate::tools::path_norm::is_within_root(&resolved, root) {
-                for (_, tmp, _) in &staged {
-                    let _ = fs::remove_file(tmp);
-                }
                 return Err(format!("Symlink target escapes workspace: {}", entry.path));
             }
             resolved
         } else {
-            target.clone()
+            target
         };
 
-        if let Some(parent) = write_target.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                for (_, tmp, _) in &staged {
-                    let _ = fs::remove_file(tmp);
-                }
-                return Err(e.to_string());
-            }
-        }
-
-        let blob_bytes = fs::read(&obj_path).map_err(|e| e.to_string())?;
-        let tmp_path = write_target
-            .parent()
-            .unwrap_or(root)
-            .join(format!(".omni.rewind.{}.tmp", uuid::Uuid::new_v4()));
-
-        {
-            let mut f = match File::create(&tmp_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    for (_, t, _) in &staged {
-                        let _ = fs::remove_file(t);
-                    }
-                    return Err(e.to_string());
-                }
-            };
-            if let Err(e) = f.write_all(&blob_bytes).and_then(|_| f.sync_all()) {
-                let _ = fs::remove_file(&tmp_path);
-                for (_, t, _) in &staged {
-                    let _ = fs::remove_file(t);
-                }
-                return Err(e.to_string());
-            }
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(entry.mode));
-        }
-        #[cfg(not(unix))]
-        {
-            if let Ok(mut perms) = fs::metadata(&tmp_path).map(|m| m.permissions()) {
-                perms.set_readonly((entry.mode & 0o200) == 0);
-                let _ = fs::set_permissions(&tmp_path, perms);
-            }
-        }
-
-        let backup_path = if write_target.exists() {
-            let bk = write_target
-                .parent()
-                .unwrap_or(root)
-                .join(format!(".omni.backup.{}.tmp", uuid::Uuid::new_v4()));
-            if let Ok(existing) = fs::read(&write_target) {
-                if fs::write(&bk, existing).is_ok() {
-                    Some(bk)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let parent = target.parent().unwrap_or(root);
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let temp = parent.join(format!(".omni.rewind.{}.tmp", uuid::Uuid::new_v4()));
+        let backup = if target.try_exists().map_err(|e| e.to_string())? {
+            Some(parent.join(format!(".omni.backup.{}.tmp", uuid::Uuid::new_v4())))
         } else {
             None
         };
-
-        staged.push((write_target, tmp_path, backup_path));
+        let pending = Pending { target, temporary: temp, backup };
+        {
+            let mut file = File::create_new(&pending.temporary).map_err(|e| e.to_string())?;
+            file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pending.temporary, fs::Permissions::from_mode(entry.mode))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(backup) = &pending.backup {
+            fs::copy(&pending.target, backup).map_err(|e| format!("Backup failed: {e}"))?;
+            if expected_hashes.and_then(|m| m.get(&entry.path)) != Some(&hash_file_streaming(backup)?) {
+                return Err(format!("File changed during rewind: {}", entry.path));
+            }
+        }
+        staged.push(pending);
     }
 
-    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let mut restored_files = Vec::new();
-
-    for (write_target, tmp_path, backup_path) in staged {
-        if let Err(err) = fs::rename(&tmp_path, &write_target) {
-            let _ = fs::remove_file(&tmp_path);
-            for (prev_target, prev_bk) in committed {
-                if let Some(bk) = prev_bk {
-                    let _ = fs::rename(&bk, &prev_target);
-                } else {
-                    let _ = fs::remove_file(&prev_target);
+    for i in 0..staged.len() {
+        let item = &staged[i];
+        let result = (|| -> Result<(), String> {
+            if let Some(backup) = &item.backup {
+                if hash_file_streaming(backup)? != hash_file_streaming(&item.target)? {
+                    return Err("File changed during rewind".into());
+                }
+            } else if item.target.try_exists().map_err(|e| e.to_string())? {
+                return Err("A new file appeared during rewind".into());
+            }
+            fs::rename(&item.temporary, &item.target).map_err(|e| e.to_string())
+        })();
+        if let Err(err) = result {
+            let mut error = format!("Batch rewind failed at '{}': {err}", item.target.display());
+            for previous in staged[..i].iter_mut().rev() {
+                if let Some(backup) = previous.backup.take() {
+                    if fs::rename(&backup, &previous.target).is_err() {
+                        error.push_str(&format!(". Recover manually from '{}'", backup.display()));
+                    }
+                } else if let Err(e) = fs::remove_file(&previous.target) {
+                    error.push_str(&format!(". Cannot undo '{}': {e}", previous.target.display()));
                 }
             }
-            if let Some(bk) = backup_path {
-                let _ = fs::remove_file(bk);
-            }
-            return Err(format!("Batch rewind failed at '{}': {}", write_target.display(), err));
+            return Err(error);
         }
-        if let Some(rel) = write_target.strip_prefix(root).ok() {
-            restored_files.push(rel.to_string_lossy().replace('\\', "/"));
-        } else {
-            restored_files.push(write_target.to_string_lossy().to_string());
-        }
-        committed.push((write_target, backup_path));
-    }
-
-    for (_, bk_opt) in committed {
-        if let Some(bk) = bk_opt {
-            let _ = fs::remove_file(bk);
-        }
+        restored_files.push(item.target.strip_prefix(root).unwrap_or(&item.target)
+            .to_string_lossy().replace('\\', "/"));
     }
 
     Ok(RewindResult {
@@ -444,6 +396,6 @@ pub fn atomic_restore_batch(
         restored_files,
         deleted_files: Vec::new(),
         skipped_large_files,
-        dirty_external_files,
+        dirty_external_files: Vec::new(),
     })
 }

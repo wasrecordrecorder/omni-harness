@@ -2570,14 +2570,6 @@ async fn handle_authorized_message(
             if let Some(cid) = active_id {
                 let stopped = ctx.stream_mgr.cancel_session(&cid).await;
                 let _ = ctx.tool_dispatcher.pty_manager.kill_all_for_chat(&cid);
-                if stopped {
-                    if let Some(ref app) = *ctx.app_handle.read().await {
-                        let _ = app.emit(
-                            "telegram-chat-stream",
-                            json!({ "chatId": cid, "type": "stopped" }),
-                        );
-                    }
-                }
                 let msg = if stopped {
                     "Работа агента остановлена."
                 } else {
@@ -2637,7 +2629,19 @@ async fn handle_authorized_message(
                     crate::engine::prompt_queue::QueuedPrompt::new(&cid, prompt_text.clone(), "telegram");
                 item.tg_chat_id = Some(tg_chat_id);
                 item.tg_message_id = msg["message_id"].as_i64();
-                let items = ctx.prompt_queue.add(item.clone()).await;
+                item.attachments = match collect_tg_attachments(tg_client, &msg, &cid).await {
+                    Ok(files) => files.into_iter().map(|a| crate::engine::prompt_queue::QueuedAttachment {
+                        name: a.name, path: a.path, kind: a.kind, data_url: None,
+                    }).collect(),
+                    Err(e) => {
+                        let _ = tg_client.send_html(tg_chat_id, &escape_html(&e), None).await;
+                        return;
+                    }
+                };
+                let Ok(items) = ctx.prompt_queue.add(item.clone()).await else {
+                    let _ = tg_client.send_html(tg_chat_id, "Не удалось сохранить очередь.", None).await;
+                    return;
+                };
                 emit_prompt_queue_updated(ctx, &cid, &items).await;
                 let token = store_choices(choices_arc, tg_chat_id, "queue", vec![item.id.clone(), cid.clone()]).await;
                 let short: String = prompt_text.chars().take(120).collect();
@@ -2671,6 +2675,7 @@ async fn handle_authorized_message(
                     choices_owned,
                     config_owned,
                     config_path_owned,
+                    None,
                 )
                 .await;
             });
@@ -2721,7 +2726,10 @@ async fn handle_callback_query(
             send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Задача уже неактуальна.", None).await;
             return;
         };
-        let items = ctx.prompt_queue.remove(&chat_id, &item_id).await;
+        let Ok(items) = ctx.prompt_queue.remove(&chat_id, &item_id).await else {
+            send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Не удалось изменить очередь.", None).await;
+            return;
+        };
         emit_prompt_queue_updated(ctx, &chat_id, &items).await;
         let text = format!("🗑 <b>Задача удалена из очереди</b>\n\n<i>Осталось: {}</i>", items.len());
         send_or_edit(tg_client, tg_chat_id, Some(msg_id), &text, None).await;
@@ -2735,14 +2743,21 @@ async fn handle_callback_query(
             send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Задача уже неактуальна.", None).await;
             return;
         };
-        let Some(item) = ctx.prompt_queue.take_specific(&chat_id, &item_id).await else {
+        let Ok(Some(item)) = ctx.prompt_queue.take_specific(&chat_id, &item_id).await else {
             send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Задача уже отправлена.", None).await;
             return;
         };
         let remaining = ctx.prompt_queue.list(&chat_id).await;
         emit_prompt_queue_updated(ctx, &chat_id, &remaining).await;
         if ctx.stream_mgr.get_session(&chat_id).await.is_some() {
-            match ctx.stream_mgr.inject_intervention(&chat_id, item.text.clone()).await {
+            let result = if item.attachments.is_empty() {
+                ctx.stream_mgr.inject_intervention(&chat_id, item.text.clone()).await
+            } else {
+                Err("Вложения можно отправить только отдельным ходом.".into())
+            };
+            let _ = ctx.prompt_queue.finish(&chat_id, &item.id, result.is_ok()).await;
+            emit_prompt_queue_updated(ctx, &chat_id, &ctx.prompt_queue.list(&chat_id).await).await;
+            match result {
                 Ok(()) => {
                     let text = format!(
                         "▶️ <b>Задача отправлена в текущий ход</b>\n\n<code>{}</code>",
@@ -2784,6 +2799,7 @@ async fn handle_callback_query(
                 choices_owned,
                 config_owned,
                 config_path_owned,
+                Some(item),
             )
             .await;
         });
@@ -2972,14 +2988,6 @@ async fn handle_callback_query(
             let stopped = if let Some(cid) = active_id {
                 let s = ctx.stream_mgr.cancel_session(&cid).await;
                 let _ = ctx.tool_dispatcher.pty_manager.kill_all_for_chat(&cid);
-                if s {
-                    if let Some(ref app) = *ctx.app_handle.read().await {
-                        let _ = app.emit(
-                            "telegram-chat-stream",
-                            json!({ "chatId": cid, "type": "stopped" }),
-                        );
-                    }
-                }
                 s
             } else {
                 false
@@ -2998,12 +3006,6 @@ async fn handle_callback_query(
             for cid in active {
                 ctx.stream_mgr.cancel_session(&cid).await;
                 let _ = ctx.tool_dispatcher.pty_manager.kill_all_for_chat(&cid);
-                if let Some(ref app) = *ctx.app_handle.read().await {
-                    let _ = app.emit(
-                        "telegram-chat-stream",
-                        json!({ "chatId": cid, "type": "stopped" }),
-                    );
-                }
             }
             let rm = serde_json::to_value(TelegramMenuBuilder::main_menu()).ok();
             send_or_edit(
@@ -3293,6 +3295,7 @@ async fn run_telegram_agent_turn(
     choices_arc: Arc<RwLock<HashMap<String, Vec<String>>>>,
     config_arc: Arc<RwLock<TelegramConfigFile>>,
     config_path_arc: Arc<RwLock<Option<PathBuf>>>,
+    queued: Option<&crate::engine::prompt_queue::QueuedPrompt>,
 ) -> String {
     let (provider, model) =
         match resolve_provider_and_model(&ctx, &providers_snap, &sessions, tg_chat_id).await {
@@ -3305,25 +3308,32 @@ async fn run_telegram_agent_turn(
             }
         };
 
-    let chat_id = match ensure_active_chat(
-        &ctx,
-        &sessions,
-        tg_chat_id,
-        &model.id,
-        Some(if prompt_text.is_empty() {
-            "Telegram Files"
-        } else {
-            &prompt_text
-        }),
-    )
-    .await
-    {
-        Ok(cid) => cid,
-        Err(e) => {
-            let _ = tg_client
-                .send_html(tg_chat_id, &escape_html(&format_user_error(&e)), None)
-                .await;
+    let chat_id = if let Some(item) = queued {
+        if ctx.app_state.db.get_chat(&item.chat_id).is_err() {
             return String::new();
+        }
+        item.chat_id.clone()
+    } else {
+        match ensure_active_chat(
+            &ctx,
+            &sessions,
+            tg_chat_id,
+            &model.id,
+            Some(if prompt_text.is_empty() {
+                "Telegram Files"
+            } else {
+                &prompt_text
+            }),
+        )
+        .await
+        {
+            Ok(cid) => cid,
+            Err(e) => {
+                let _ = tg_client
+                    .send_html(tg_chat_id, &escape_html(&format_user_error(&e)), None)
+                    .await;
+                return String::new();
+            }
         }
     };
 
@@ -3354,11 +3364,17 @@ async fn run_telegram_agent_turn(
     };
     let workspace_str = workspace_path.to_string_lossy().to_string();
 
-    let tg_attachments = match collect_tg_attachments(&tg_client, &msg, &chat_id).await {
-        Ok(items) => items,
-        Err(e) => {
-            let _ = tg_client.send_html(tg_chat_id, &escape_html(&e), None).await;
-            return String::new();
+    let tg_attachments = if let Some(item) = queued {
+        item.attachments.iter().map(|a| TgAttachment {
+            name: a.name.clone(), kind: a.kind.clone(), path: a.path.clone(),
+        }).collect()
+    } else {
+        match collect_tg_attachments(&tg_client, &msg, &chat_id).await {
+            Ok(items) => items,
+            Err(e) => {
+                let _ = tg_client.send_html(tg_chat_id, &escape_html(&e), None).await;
+                return String::new();
+            }
         }
     };
 
@@ -3453,6 +3469,9 @@ async fn run_telegram_agent_turn(
     let pending_user_msg = build_tg_user_msg(&ctx, &model.id, &agent_prompt, audio_parts, &file_atts).await;
 
     if ctx.stream_mgr.get_session(&chat_id).await.is_some() {
+        if queued.is_some() {
+            return String::new();
+        }
         match ctx
             .stream_mgr
             .inject_intervention(&chat_id, user_display_text)
@@ -3478,11 +3497,20 @@ async fn run_telegram_agent_turn(
 
     let chat_lock = get_chat_lock(&chat_id).await;
     let _chat_turn_guard = chat_lock.lock().await;
-    TelegramUploadManager::register_active_chat(&chat_id, tg_client.clone(), tg_chat_id).await;
-
     persist_session_snapshot(&config_arc, &config_path_arc, &sessions, None).await;
 
-    let existing_msgs = ctx.app_state.db.list_messages(&chat_id).unwrap_or_default();
+    let Some(session) = ctx.stream_mgr.try_create_session(&chat_id).await else {
+        let _ = tg_client.send_html(tg_chat_id, "В чате уже начата другая задача.", None).await;
+        return String::new();
+    };
+    let existing_msgs = match ctx.app_state.db.list_messages(&chat_id) {
+        Ok(messages) => messages,
+        Err(_) => {
+            ctx.stream_mgr.remove_session_if_current(&chat_id, &session).await;
+            let _ = tg_client.send_html(tg_chat_id, "Не удалось загрузить историю.", None).await;
+            return String::new();
+        }
+    };
     let seq = existing_msgs.last().map(|m| m.sequence_num + 1).unwrap_or(1);
     let user_msg = crate::db::chats::Message {
         id: uuid::Uuid::new_v4().to_string(),
@@ -3496,13 +3524,19 @@ async fn run_telegram_agent_turn(
         sequence_num: seq,
         created_at: chrono::Utc::now().to_rfc3339(),
     };
-    let _ = ctx.app_state.db.create_message(&user_msg);
+    if ctx.app_state.db.create_message(&user_msg).is_err() {
+        ctx.stream_mgr.remove_session_if_current(&chat_id, &session).await;
+        let _ = tg_client.send_html(tg_chat_id, "Не удалось сохранить сообщение.", None).await;
+        return String::new();
+    }
+    TelegramUploadManager::register_active_chat(&chat_id, tg_client.clone(), tg_chat_id).await;
+    let turn_id = user_msg.id;
     let stream_app_handle = ctx.app_handle.read().await.clone();
     if let Some(ref app) = stream_app_handle {
         let _ = app.emit(
             "telegram-chat-stream",
             json!({
-                "chatId": chat_id,
+                "chatId": chat_id, "turnId": turn_id,
                 "type": "start",
                 "userText": user_display_text,
                 "modelId": model.id,
@@ -3535,7 +3569,6 @@ async fn run_telegram_agent_turn(
     let http_client = crate::build_http_client(eff_px_en, eff_px_url.as_deref(), Some(&ctx.http_client))
         .unwrap_or_else(|_| ctx.http_client.clone());
 
-    let session = ctx.stream_mgr.create_session(&chat_id).await;
     let contract_mutex = {
         let mut map = ctx.active_contracts.write().await;
         map.entry(chat_id.clone())
@@ -3576,6 +3609,7 @@ async fn run_telegram_agent_turn(
     }
 
     let stream_chat_id = chat_id.clone();
+    let stream_turn_id = turn_id.clone();
     let stream_app_ev = stream_app_handle.clone();
     let event_sessions = sessions.clone();
     let event_task = tokio::spawn(async move {
@@ -3589,7 +3623,7 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "content", "delta": delta }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "content", "delta": delta }),
                         );
                     }
                     final_text.push_str(&delta);
@@ -3598,7 +3632,7 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "thinking", "delta": delta }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "thinking", "delta": delta }),
                         );
                     }
                     reasoning_text.push_str(&delta);
@@ -3612,7 +3646,7 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "tool_start", "id": id, "name": name, "arguments": arguments }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "tool_start", "id": id, "name": name, "arguments": arguments }),
                         );
                     }
                     tool_stream.on_tool_start(&id, &name, &arguments);
@@ -3636,7 +3670,7 @@ async fn run_telegram_agent_turn(
                         let _ = app.emit(
                             "telegram-chat-stream",
                             json!({
-                                "chatId": stream_chat_id,
+                                "chatId": stream_chat_id, "turnId": stream_turn_id,
                                 "type": "tool_end",
                                 "id": id,
                                 "success": success,
@@ -3661,7 +3695,7 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "retry", "attempt": attempt, "reason": reason }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "retry", "attempt": attempt, "reason": reason }),
                         );
                     }
                     tool_stream.on_retry(attempt, &reason);
@@ -3683,7 +3717,7 @@ async fn run_telegram_agent_turn(
                         let _ = app.emit(
                             "telegram-chat-stream",
                             json!({
-                                "chatId": stream_chat_id,
+                                "chatId": stream_chat_id, "turnId": stream_turn_id,
                                 "type": "context_compacted",
                                 "beforeTokens": before_tokens,
                                 "afterTokens": after_tokens,
@@ -3735,7 +3769,7 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "turn_buffer_reset" }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "turn_buffer_reset" }),
                         );
                     }
                 }
@@ -3749,7 +3783,7 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "retroactive_reasoning_move", "reasoningContent": text }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "retroactive_reasoning_move", "reasoningContent": text }),
                         );
                     }
                 }
@@ -3757,17 +3791,12 @@ async fn run_telegram_agent_turn(
                     if let Some(ref app) = stream_app_ev {
                         let _ = app.emit(
                             "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "task_board_updated", "items": items }),
+                            json!({ "chatId": stream_chat_id, "turnId": stream_turn_id, "type": "task_board_updated", "items": items }),
                         );
                     }
                 }
                 crate::llm::StreamEvent::Error { error } => {
-                    if let Some(ref app) = stream_app_ev {
-                        let _ = app.emit(
-                            "telegram-chat-stream",
-                            json!({ "chatId": stream_chat_id, "type": "error", "error": error }),
-                        );
-                    }
+                    // The final event is emitted once the transcript is stored.
                     error_text = Some(error);
                 }
                 _ => {}
@@ -3922,7 +3951,6 @@ async fn run_telegram_agent_turn(
             agent_prompt.clone()
         };
         loop {
-            let hist_len_before = history.len();
             let turn_res = crate::engine::single_agent::SingleAgentRunner::run_turn(
                 &http_client,
                 &chat_id,
@@ -3955,10 +3983,7 @@ async fn run_telegram_agent_turn(
             if !session.is_active() {
                 break Ok(());
             }
-            let used_tools = history[hist_len_before..]
-                .iter()
-                .any(|m| m.role == "tool" || m.tool_calls.as_ref().map(|v| !v.is_empty()).unwrap_or(false));
-            if used_tools {
+            if session.turn_used_tools() {
                 g.zero_tool_streak = 0;
             } else {
                 g.zero_tool_streak += 1;
@@ -3971,7 +3996,7 @@ async fn run_telegram_agent_turn(
                     .await;
                 break Ok(());
             }
-            let verdict = crate::engine::goal_loop::evaluate_transcript(
+            let evaluation = crate::engine::goal_loop::evaluate_transcript(
                 &http_client,
                 &provider.name,
                 &provider.base_url,
@@ -3981,8 +4006,11 @@ async fn run_telegram_agent_turn(
                 &model.id,
                 &g.condition,
                 &history,
-            )
-            .await;
+            );
+            let verdict = tokio::select! {
+                _ = session.cancelled() => break Err("User canceled execution".to_string()),
+                result = evaluation => result,
+            };
             match verdict {
                 Ok(crate::engine::goal_loop::EvaluatorVerdict::Met { reason }) => {
                     let _ = ctx.app_state.db.delete_goal_state(&chat_id);
@@ -4032,8 +4060,6 @@ async fn run_telegram_agent_turn(
     ws_tools.set_plan_mode(false);
     drop(tx);
 
-    ctx.stream_mgr.remove_session_if_current(&chat_id, &session).await;
-    drop(contract_lock);
     typing_active.store(false, Ordering::SeqCst);
     typing_task.abort();
 
@@ -4046,82 +4072,82 @@ async fn run_telegram_agent_turn(
         ),
     };
 
-    if !history.is_empty() {
-        if let Ok(hist_json) = serde_json::to_string(&history) {
-            let _ = ctx.app_state.db.save_checkpoint(&chat_id, &hist_json);
-            let _ = ctx.app_state.db.save_checkpoint(&tg_ctx_key, &hist_json);
-        }
-    }
+    let mut failure = if !session.is_active() {
+        Some("User canceled execution".to_string())
+    } else {
+        error_text.or_else(|| run_res.err()).or_else(|| {
+            final_text.trim().is_empty().then(|| "Задача завершена без текстового ответа.".to_string())
+        })
+    };
 
-    if !final_text.trim().is_empty() {
-        let asst_msg = crate::db::chats::Message {
+    // Preserve partial output for review, without treating it as a successful
+    // completion or running any of its media delivery actions.
+    let persisted = (|| -> Result<(), String> {
+        let db = &ctx.app_state.db;
+        let checkpoint = (!history.is_empty()).then(|| serde_json::to_string(&history))
+            .transpose().map_err(|e| e.to_string())?;
+        let content = if final_text.trim().is_empty() {
+            format!("[Telegram] {}", failure.as_deref().unwrap_or_default())
+        } else {
+            final_text.clone()
+        };
+        let reply = crate::db::chats::Message {
             id: uuid::Uuid::new_v4().to_string(),
             chat_id: chat_id.clone(),
-            role: "assistant".to_string(),
-            content: final_text.clone(),
+            role: "assistant".into(),
+            content,
             model_id: Some(model.id.clone()),
-            reasoning_content: if reasoning_text.is_empty() {
-                None
-            } else {
-                Some(reasoning_text)
-            },
+            reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
             tool_calls: None,
             tool_call_id: None,
             sequence_num: seq + 1,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
-        let _ = ctx.app_state.db.create_message(&asst_msg);
-        let chat_title = ctx
-            .app_state
-            .db
-            .get_chat(&chat_id)
-            .map(|c| c.title)
-            .unwrap_or_else(|_| "Telegram Chat".to_string());
-        let prev_cached_json = ctx
-            .app_state
-            .db
-            .get_cached_chat_messages(&chat_id)
-            .ok()
-            .flatten()
-            .map(|(_, j)| j);
-        let rich_json = crate::history_to_ui_json(
-            &chat_id,
-            &history,
-            prev_cached_json.as_deref(),
-            Some(&model.id),
-            None,
+        let cached = db.get_cached_chat_messages(&chat_id).map_err(|e| e.to_string())?;
+        let rich = crate::history_to_ui_json(
+            &chat_id, &history, cached.as_ref().map(|(_, j)| j.as_str()),
+            Some(&model.id), failure.as_deref(),
         );
-        if let Some(j) = rich_json {
-            let _ = ctx.app_state.db.sync_chat_context(&chat_id, &chat_title, &j);
-        } else if let Ok(all_db_msgs) = ctx.app_state.db.list_messages(&chat_id) {
-            let json_msgs: Vec<_> = all_db_msgs.into_iter().map(|m| {
-                serde_json::json!({
-                    "id": m.id,
-                    "chatId": m.chat_id,
-                    "role": m.role,
-                    "content": m.content,
-                    "modelId": m.model_id,
-                    "reasoningContent": m.reasoning_content,
-                    "createdAt": m.created_at,
-                })
-            }).collect();
-            if let Ok(j) = serde_json::to_string(&json_msgs) {
-                let _ = ctx.app_state.db.sync_chat_context(&chat_id, &chat_title, &j);
+        let json = if let Some(json) = rich {
+            if failure.is_some() && !final_text.trim().is_empty() {
+                let mut messages: Vec<Value> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+                if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") {
+                    last["content"] = json!(final_text);
+                }
+                serde_json::to_string(&messages).map_err(|e| e.to_string())?
+            } else {
+                json
             }
-        }
-        if let Some(ref app) = stream_app_handle {
-            let _ = app.emit(
-                "telegram-chat-stream",
-                json!({
-                    "chatId": chat_id,
-                    "type": "done",
-                    "modelId": model.id,
-                    "providerId": provider.id,
-                }),
-            );
-        }
-        emit_chat_updated(&ctx, &chat_id).await;
+        } else {
+            let mut messages = db.list_messages(&chat_id).map_err(|e| e.to_string())?;
+            messages.push(reply.clone());
+            serde_json::to_string(&messages).map_err(|e| e.to_string())?
+        };
+        db.finish_telegram_turn(&turn_id, &reply, checkpoint.as_deref(), &json)
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(e) = persisted {
+        failure = Some(format!("Не удалось сохранить ответ: {e}"));
+    }
+    ctx.stream_mgr.remove_session_if_current(&chat_id, &session).await;
+    drop(contract_lock);
+    if let Some(ref app) = stream_app_handle {
+        let event_type = match failure.as_deref() {
+            Some("User canceled execution") => "stopped",
+            Some(_) => "error",
+            None => "done",
+        };
+        let _ = app.emit(
+            "telegram-chat-stream",
+            json!({
+                "chatId": chat_id, "turnId": turn_id, "type": event_type,
+                "error": failure, "modelId": model.id, "providerId": provider.id,
+            }),
+        );
+    }
+    emit_chat_updated(&ctx, &chat_id).await;
 
+    if failure.is_none() {
         let media_list = extract_media_attachments(&final_text);
         let clean_text = if media_list.is_empty() {
             final_text.clone()
@@ -4174,90 +4200,10 @@ async fn run_telegram_agent_turn(
             );
             let _ = tg_client.send_html(tg_chat_id, &notif, Some(&kb)).await;
         }
-    } else {
-        let err_msg = error_text
-            .or_else(|| run_res.err())
-            .unwrap_or_else(|| "Задача завершена без текстового ответа.".to_string());
+    } else if let Some(err_msg) = failure {
         if err_msg == "User canceled execution" {
-            if let Some(ref app) = stream_app_handle {
-                let _ = app.emit(
-                    "telegram-chat-stream",
-                    json!({ "chatId": chat_id, "type": "stopped" }),
-                );
-            }
-            emit_chat_updated(&ctx, &chat_id).await;
-            return chat_id.clone();
+            return String::new();
         }
-        let has_turn_history = history
-            .last()
-            .map(|m| m.role == "assistant" || m.role == "tool")
-            .unwrap_or(false);
-        if !has_turn_history {
-            let asst_msg = crate::db::chats::Message {
-                id: uuid::Uuid::new_v4().to_string(),
-                chat_id: chat_id.clone(),
-                role: "assistant".to_string(),
-                content: format!("[Telegram] {}", err_msg),
-                model_id: Some(model.id.clone()),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                sequence_num: seq + 1,
-                created_at: chrono::Utc::now().to_rfc3339(),
-            };
-            let _ = ctx.app_state.db.create_message(&asst_msg);
-        }
-        let chat_title = ctx
-            .app_state
-            .db
-            .get_chat(&chat_id)
-            .map(|c| c.title)
-            .unwrap_or_else(|_| "Telegram Chat".to_string());
-        let prev_cached_json = ctx
-            .app_state
-            .db
-            .get_cached_chat_messages(&chat_id)
-            .ok()
-            .flatten()
-            .map(|(_, j)| j);
-        let rich_json = crate::history_to_ui_json(
-            &chat_id,
-            &history,
-            prev_cached_json.as_deref(),
-            Some(&model.id),
-            Some(&err_msg),
-        );
-        if let Some(j) = rich_json {
-            let _ = ctx.app_state.db.sync_chat_context(&chat_id, &chat_title, &j);
-        } else if let Ok(all_db_msgs) = ctx.app_state.db.list_messages(&chat_id) {
-            let json_msgs: Vec<_> = all_db_msgs.into_iter().map(|m| {
-                serde_json::json!({
-                    "id": m.id,
-                    "chatId": m.chat_id,
-                    "role": m.role,
-                    "content": m.content,
-                    "modelId": m.model_id,
-                    "reasoningContent": m.reasoning_content,
-                    "createdAt": m.created_at,
-                })
-            }).collect();
-            if let Ok(j) = serde_json::to_string(&json_msgs) {
-                let _ = ctx.app_state.db.sync_chat_context(&chat_id, &chat_title, &j);
-            }
-        }
-        if let Some(ref app) = stream_app_handle {
-            let _ = app.emit(
-                "telegram-chat-stream",
-                json!({
-                    "chatId": chat_id,
-                    "type": "error",
-                    "error": err_msg,
-                    "modelId": model.id,
-                    "providerId": provider.id,
-                }),
-            );
-        }
-        emit_chat_updated(&ctx, &chat_id).await;
         let is_active = {
             let map = sessions.read().await;
             map.get(&tg_chat_id).and_then(|s| s.active_chat_id.as_deref()) == Some(chat_id.as_str())
@@ -4286,6 +4232,7 @@ async fn run_telegram_agent_turn(
             );
             let _ = tg_client.send_html(tg_chat_id, &notif, Some(&kb)).await;
         }
+        return String::new();
     }
 
     chat_id
@@ -4302,6 +4249,7 @@ async fn run_tg_turn_draining(
     choices_arc: Arc<RwLock<HashMap<String, Vec<String>>>>,
     config_arc: Arc<RwLock<TelegramConfigFile>>,
     config_path_arc: Arc<RwLock<Option<PathBuf>>>,
+    mut queued: Option<crate::engine::prompt_queue::QueuedPrompt>,
 ) {
     let mut next_msg = msg;
     let mut next_text = prompt_text;
@@ -4317,13 +4265,39 @@ async fn run_tg_turn_draining(
             choices_arc.clone(),
             config_arc.clone(),
             config_path_arc.clone(),
+            queued.as_ref(),
         )
         .await;
+        if let Some(item) = queued.take() {
+            if ctx.prompt_queue.finish(&item.chat_id, &item.id, !chat_id.is_empty()).await.is_err() {
+                return;
+            }
+            emit_prompt_queue_updated(&ctx, &item.chat_id, &ctx.prompt_queue.list(&item.chat_id).await).await;
+        }
         if chat_id.is_empty() {
             return;
         }
-        let Some(item) = ctx.prompt_queue.take_next(&chat_id).await else {
-            return;
+        let item = match ctx.prompt_queue.take_telegram(&chat_id, tg_chat_id).await {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                // A desktop prompt must keep its attachments and must not be
+                // delivered to a Telegram recipient. The UI rechecks the head
+                // atomically in case this notification arrives late.
+                let items = ctx.prompt_queue.list(&chat_id).await;
+                if let Some(next) = items.first().filter(|p| p.source == "app" && !p.interrupted) {
+                    if let Some(app) = ctx.app_handle.read().await.as_ref() {
+                        let _ = app.emit("prompt-queue-updated", json!({
+                            "chatId": chat_id,
+                            "readyId": next.id,
+                        }));
+                    }
+                }
+                return;
+            }
+            Err(_) => {
+                let _ = tg_client.send_html(tg_chat_id, "Не удалось прочитать очередь.", None).await;
+                return;
+            }
         };
         let remaining = ctx.prompt_queue.list(&chat_id).await;
         emit_prompt_queue_updated(&ctx, &chat_id, &remaining).await;
@@ -4344,7 +4318,8 @@ async fn run_tg_turn_draining(
                 .await;
         }
         next_msg = json!({ "message_id": item.tg_message_id.unwrap_or(0) });
-        next_text = item.text;
+        next_text = item.text.clone();
+        queued = Some(item);
     }
 }
 

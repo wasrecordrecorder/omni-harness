@@ -867,7 +867,17 @@ pub fn capture_window_or_desktop_png(
         }
         let hdc_mem = win32::CreateCompatibleDC(hdc_screen);
         let hbm = win32::CreateCompatibleBitmap(hdc_screen, width, height);
-        let old_obj = win32::SelectObject(hdc_mem, hbm);
+        let old_obj = if hdc_mem.is_null() || hbm.is_null() {
+            null_mut()
+        } else {
+            win32::SelectObject(hdc_mem, hbm)
+        };
+        if old_obj.is_null() {
+            if !hbm.is_null() { win32::DeleteObject(hbm); }
+            if !hdc_mem.is_null() { win32::DeleteDC(hdc_mem); }
+            win32::ReleaseDC(null_mut(), hdc_screen);
+            return Err("Cannot allocate capture bitmap".into());
+        }
 
         let mut bmi = win32::BITMAPINFO {
             bmiHeader: win32::BITMAPINFOHEADER {
@@ -888,34 +898,33 @@ pub fn capture_window_or_desktop_png(
 
         let mut bgra: Vec<u8> = vec![0u8; (width * height * 4) as usize];
         let mut capture_method = "BitBlt";
+        let mut read_ok = false;
+        let mut read_bitmap = |pixels: &mut [u8]| {
+            if win32::SelectObject(hdc_mem, old_obj).is_null() {
+                return false;
+            }
+            let rows = win32::GetDIBits(
+                hdc_mem, hbm, 0, height as u32, pixels.as_mut_ptr() as *mut c_void, &mut bmi, 0,
+            );
+            let selected = win32::SelectObject(hdc_mem, hbm);
+            if rows != height || selected.is_null() {
+                pixels.fill(0);
+                return false;
+            }
+            true
+        };
 
         if !hwnd.is_null() {
             let pw_full = win32::PrintWindow(hwnd, hdc_mem, win32::PW_RENDERFULLCONTENT) != 0;
             if pw_full {
-                win32::GetDIBits(
-                    hdc_mem,
-                    hbm,
-                    0,
-                    height as u32,
-                    bgra.as_mut_ptr() as *mut c_void,
-                    &mut bmi,
-                    0,
-                );
+                read_ok = read_bitmap(&mut bgra);
                 capture_method = "PrintWindow_FullContent";
             }
 
             if !pw_full || is_bgra_blank(&bgra) {
                 let pw_basic = win32::PrintWindow(hwnd, hdc_mem, 0) != 0;
                 if pw_basic {
-                    win32::GetDIBits(
-                        hdc_mem,
-                        hbm,
-                        0,
-                        height as u32,
-                        bgra.as_mut_ptr() as *mut c_void,
-                        &mut bmi,
-                        0,
-                    );
+                    read_ok = read_bitmap(&mut bgra);
                     capture_method = "PrintWindow_GDI";
                 }
             }
@@ -934,22 +943,14 @@ pub fn capture_window_or_desktop_png(
                     120,
                     &mut dummy,
                 );
-                win32::GetDIBits(
-                    hdc_mem,
-                    hbm,
-                    0,
-                    height as u32,
-                    bgra.as_mut_ptr() as *mut c_void,
-                    &mut bmi,
-                    0,
-                );
+                read_ok = read_bitmap(&mut bgra);
                 capture_method = "WM_PRINT";
             }
 
             if is_bgra_blank(&bgra) {
                 if let Some(ref wm) = win_meta {
                     if !wm.is_offscreen {
-                        win32::BitBlt(
+                        let copied = win32::BitBlt(
                             hdc_mem,
                             0,
                             0,
@@ -960,36 +961,24 @@ pub fn capture_window_or_desktop_png(
                             wm.bounds.y,
                             win32::SRCCOPY,
                         );
-                        win32::GetDIBits(
-                            hdc_mem,
-                            hbm,
-                            0,
-                            height as u32,
-                            bgra.as_mut_ptr() as *mut c_void,
-                            &mut bmi,
-                            0,
-                        );
+                        read_ok = copied != 0 && read_bitmap(&mut bgra);
                         capture_method = "Screen_BitBlt_Fallback";
                     }
                 }
             }
         } else {
-            win32::BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, win32::SRCCOPY);
-            win32::GetDIBits(
-                hdc_mem,
-                hbm,
-                0,
-                height as u32,
-                bgra.as_mut_ptr() as *mut c_void,
-                &mut bmi,
-                0,
-            );
+            read_ok = win32::BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, win32::SRCCOPY) != 0
+                && read_bitmap(&mut bgra);
         }
 
         win32::SelectObject(hdc_mem, old_obj);
         win32::DeleteObject(hbm);
         win32::DeleteDC(hdc_mem);
         win32::ReleaseDC(null_mut(), hdc_screen);
+
+        if !read_ok || (!hwnd.is_null() && !is_window_valid(hwnd as usize)) {
+            return Err("Capture failed or target window closed".into());
+        }
 
         if let Some((vx, vy)) = virtual_cursor {
             draw_virtual_cursor_reticle(&mut bgra, width, height, vx, vy);

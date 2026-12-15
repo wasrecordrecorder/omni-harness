@@ -508,6 +508,7 @@ async fn stream_anthropic_inner(
             let mut output_tokens = 0_u32;
             let mut cache_read_input_tokens = 0_u32;
             let mut cache_creation_input_tokens = 0_u32;
+            let mut stopped = false;
             let mut finish_reason: Option<String> = None;
 
             while let Some(chunk_res) = byte_stream.next().await {
@@ -688,6 +689,10 @@ async fn stream_anthropic_inner(
                                     }
                                 }
                                 "message_stop" => {
+                                    if !tool_blocks.is_empty() {
+                                        return Err(LlmError::StreamError("Incomplete tool block".into()));
+                                    }
+                                    stopped = true;
                                     let total = input_tokens.saturating_add(output_tokens);
                                     let _ = sender
                                         .send(StreamEvent::Finish {
@@ -733,6 +738,9 @@ async fn stream_anthropic_inner(
                 }
             }
 
+            if !stopped {
+                return Err(LlmError::StreamError("Stream ended before the provider confirmed completion".into()));
+            }
             let mut remaining_keys: Vec<usize> = tool_blocks.keys().cloned().collect();
             remaining_keys.sort_unstable();
             for idx in remaining_keys {

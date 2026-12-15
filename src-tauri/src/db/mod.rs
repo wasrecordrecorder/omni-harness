@@ -23,6 +23,49 @@ pub struct FileSnapshot {
     pub created_at: String,
 }
 
+impl FileSnapshot {
+    fn verify_rollback(&self) -> Result<(), AppError> {
+        let expected = self.after_blob.as_deref()
+            .ok_or_else(|| AppError::InvalidState("Snapshot has no verification data".into()))?;
+        let path = Path::new(&self.file_path);
+        if std::fs::metadata(path)?.len() != expected.len() as u64 || std::fs::read(path)? != expected {
+            return Err(AppError::InvalidState(format!("File changed since edit: {}", self.file_path)));
+        }
+        Ok(())
+    }
+
+    fn restore_original(&self) -> Result<(), AppError> {
+        self.verify_rollback()?;
+        let path = Path::new(&self.file_path);
+        if self.existed_before {
+            let data = self.before_blob.as_deref()
+                .ok_or_else(|| AppError::InvalidState("Snapshot has no original data".into()))?;
+            atomic_write(path, data)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn reapply(&self) -> Result<(), AppError> {
+        let path = Path::new(&self.file_path);
+        let data = self.after_blob.as_deref()
+            .ok_or_else(|| AppError::InvalidState("Missing recovery data".into()))?;
+        if !self.existed_before {
+            // Never overwrite another process's newly created file.
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(path)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            return Ok(());
+        }
+        if Some(std::fs::read(path)?.as_slice()) != self.before_blob.as_deref() {
+            return Err(AppError::InvalidState("File changed during rollback".into()));
+        }
+        atomic_write(path, data)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRecord {
@@ -67,7 +110,14 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AppError> {
         Some(parent) => parent.join(temp_name),
         None => PathBuf::from(temp_name),
     };
-    std::fs::write(&temp_path, data)?;
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(&temp_path)?;
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
     if let Err(err) = std::fs::rename(&temp_path, path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(err.into());
@@ -398,16 +448,68 @@ impl Database {
         Ok(result)
     }
 
+    /// Fold chronological snapshots into the original and final contents of
+    /// each file. Undo also requires an uninterrupted chain within this chat.
+    pub fn fold_file_snapshots(
+        &self,
+        ids: &[String],
+        undo_chat: Option<&str>,
+    ) -> Result<Vec<FileSnapshot>, AppError> {
+        let mut positions = std::collections::HashMap::new();
+        let mut files: Vec<FileSnapshot> = Vec::new();
+        for id in ids {
+            let next = self.get_file_snapshot(id)?;
+            if let Some(chat) = undo_chat {
+                if next.chat_id != chat || next.after_blob.is_none()
+                    || (next.existed_before && next.before_blob.is_none())
+                {
+                    return Err(AppError::InvalidState(format!("Incomplete or unrelated snapshot: {id}")));
+                }
+            }
+            let key = crate::tools::path_norm::path_key(Path::new(&next.file_path));
+            let index = *positions.entry(key).or_insert(files.len());
+            if let Some(file) = files.get_mut(index) {
+                if undo_chat.is_some() && (!next.existed_before || file.after_blob != next.before_blob) {
+                    return Err(AppError::InvalidState(format!(
+                        "Changes outside the selected edits: {}", next.file_path
+                    )));
+                }
+                file.after_blob = next.after_blob;
+            } else {
+                files.push(next);
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn rollback_file_snapshots(&self, chat: &str, ids: &[String]) -> Result<(), AppError> {
+        let files = self.fold_file_snapshots(ids, Some(chat))?;
+        for file in &files {
+            file.verify_rollback()?;
+        }
+        for (index, file) in files.iter().enumerate() {
+            if let Err(err) = file.restore_original() {
+                let mut failures = Vec::new();
+                for previous in files[..index].iter().rev() {
+                    if let Err(cause) = previous.reapply() {
+                        failures.push(format!("{} ({cause})", previous.file_path));
+                    }
+                }
+                if failures.is_empty() {
+                    return Err(err);
+                }
+                return Err(AppError::InvalidState(format!(
+                    "{err}. Review files that could not be returned to their previous state: {}",
+                    failures.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn rollback_file_snapshot(&self, snapshot_id: &str) -> Result<FileSnapshot, AppError> {
         let snapshot = self.get_file_snapshot(snapshot_id)?;
-        let target_path = PathBuf::from(&snapshot.file_path);
-        if snapshot.existed_before {
-            if let Some(ref data) = snapshot.before_blob {
-                atomic_write(&target_path, data)?;
-            }
-        } else if target_path.exists() {
-            std::fs::remove_file(&target_path)?;
-        }
+        snapshot.restore_original()?;
         Ok(snapshot)
     }
 
@@ -705,6 +807,11 @@ impl Database {
         tx.execute(
             "DELETE FROM messages WHERE chat_id = ?1 AND sequence_num > ?2",
             rusqlite::params![chat_id, message_seq],
+        )?;
+        tx.execute("DELETE FROM chat_context_cache WHERE chat_id = ?1", [chat_id])?;
+        tx.execute(
+            "DELETE FROM agent_checkpoints WHERE chat_id IN (?1, ?2)",
+            rusqlite::params![format!("full_ctx:{chat_id}"), format!("tg_ctx:{chat_id}")],
         )?;
         tx.execute("DELETE FROM agent_checkpoints WHERE chat_id = ?1", [chat_id])?;
         tx.commit()?;
