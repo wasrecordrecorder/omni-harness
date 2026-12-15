@@ -1,6 +1,6 @@
 # OmniHarness
 
-[![Version](https://img.shields.io/badge/version-1.0.7-brightgreen.svg)](https://github.com/wasrecordrecorder/omni-harness/releases)
+[![Version](https://img.shields.io/badge/version-1.0.8-brightgreen.svg)](https://github.com/wasrecordrecorder/omni-harness/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?logo=windows&logoColor=white)](https://github.com/wasrecordrecorder/omni-harness)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2.2-FFC131?logo=tauri&logoColor=black)](https://tauri.app/)
